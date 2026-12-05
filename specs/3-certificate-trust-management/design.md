@@ -87,7 +87,7 @@ configuration.
 | `add_trusted_cert` | `(store, path, purpose=None) → MacosCertTrustActionResult` | Validate + dispatch `security add-trusted-cert` |
 | `remove_trusted_cert` | `(store, fingerprint) → MacosCertTrustActionResult` | Probe + dispatch `security delete-certificate` |
 | `list_trusted_certs` | `(store) → list[MacosCertTrustInfo]` | `security find-certificate -a -p` then split + parse |
-| `get_cert_details` | `(fingerprint) → MacosCertTrustInfo \| None` | `security find-certificate -Z` per keychain |
+| `get_cert_details` | `(fingerprint) → MacosCertTrustInfo \| None` | `security find-certificate -a -p` per keychain, SHA-256 matched in Python |
 | `update_trust_store` | `() → MacosCertTrustActionResult` | No-op SUCCESS |
 
 ### `MacosCertTrustManagerConfig`
@@ -195,8 +195,8 @@ a `security add-trusted-cert` command and the result SHALL be
 ### Property 2: Fingerprint-Based Idempotency
 
 *For any* call to `add_trusted_cert` whose certificate's SHA-256
-fingerprint matches one already in the keychain (per
-`security find-certificate -Z`), the runner SHALL NOT receive a
+fingerprint matches one already in the keychain (per the
+`security find-certificate -a -p` listing), the runner SHALL NOT receive a
 `security add-trusted-cert` command and the result SHALL be
 `SKIPPED`.
 
@@ -320,7 +320,7 @@ calling user.
 | Operation | Command |
 |-----------|---------|
 | Read source PEM | `cat <path>` |
-| Probe keychain for fingerprint | `security find-certificate -Z <fp> <keychain>` |
+| Probe keychain for fingerprint | `security find-certificate -a -p <keychain>`, SHA-256 of each PEM compared in Python (MYT-190); write's elevation (D38) |
 | Add trusted cert | `security add-trusted-cert -d -r trustRoot -k <keychain> <path>` |
 | Remove trusted cert | `security delete-certificate -Z <fp> <keychain>` |
 | List trusted certs | `security find-certificate -a -p <keychain>` |
@@ -346,14 +346,21 @@ All other failures surface as `MacosCertTrustActionResult` with
 
 ### Idempotency Guards
 
-Before adding, the manager runs
-`security find-certificate -Z <fp> <keychain>`.  Exit 0 indicates the
-fingerprint is already present; the manager returns `SKIPPED` without
-running `add-trusted-cert`.
+Before adding, the manager lists the keychain with
+`security find-certificate -a -p <keychain>` (with the write's
+elevation, D38) and computes the SHA-256 of each listed PEM.  A match
+means the fingerprint is already present; the manager returns
+`SKIPPED` without running `add-trusted-cert` (MYT-190: security(1)
+documents `find-certificate -Z` as "print SHA-256 (and SHA-1) hash",
+an output flag without a value, so it cannot select by hash).
 
-Before removing, the same probe is used; exit 1 means the
-fingerprint is absent and the manager returns `SKIPPED` without
-running `delete-certificate`.
+Before removing, the same probe is used; a successful listing without
+a match, or a failure whose stderr says the item "could not be found"
+(empty keychain), means the fingerprint is absent and the manager
+returns `SKIPPED` without running `delete-certificate`.  Any other
+listing failure leaves presence unknown and `delete-certificate`
+runs (and reports its own result).  security(1) documents
+`delete-certificate -Z` as taking a SHA-256 (or SHA-1) hash.
 
 ### PEM Validation
 

@@ -173,8 +173,10 @@ def test_enable_encryption_invokes_fdesetup_for_boot_volume():
 def test_enable_encryption_invokes_diskutil_for_data_volume():
     """
         enable_encryption on a data volume dispatches
-        ``diskutil apfs encryptVolume <volume> -user <user>`` with
-        the passphrase delivered via stdin.
+        ``diskutil apfs encryptVolume <volume> -user <user>
+        -stdinpassphrase`` with the passphrase delivered via stdin
+        (MYT-632: diskutil(8) reads stdin only with
+        -stdinpassphrase).
     """
     runner = _MockCommandRunner(
         default_result=RunResult(exit_code=0, stdout="", stderr=""),
@@ -198,8 +200,152 @@ def test_enable_encryption_invokes_diskutil_for_data_volume():
         if c["args"][:3] == ["diskutil", "apfs", "encryptVolume"]
     ]
     testbase.assert_equal(len(encrypt_calls), 1)
+    testbase.assert_equal(
+        encrypt_calls[0]["args"],
+        [
+            "diskutil", "apfs", "encryptVolume", _DATA_VOLUME,
+            "-user", "alice", "-stdinpassphrase",
+        ],
+    )
     testbase.assert_equal(encrypt_calls[0]["stdin"], "hunter2")
     testbase.assert_equal(result.requires_reboot, False)
+    return
+
+
+_ENABLE_OUTPUT_PLIST = plistlib.dumps(
+    {
+        "RecoveryKey": "WXYZ-1234-ABCD-5678-EFGH-9012",
+        "EnabledUser": "alice",
+    },
+).decode("utf-8")
+
+_ENABLE_ARGV_WITH_PLIST = (
+    "fdesetup", "enable", "-user", "alice", "-inputplist", "-outputplist",
+)
+
+
+def test_enable_encryption_writes_recovery_key_0600_and_redacts_stdout():
+    """
+        D39: with ``recovery_key_path`` the boot enable adds
+        ``-outputplist`` (fdesetup(8)), writes ``RecoveryKey`` with
+        ``touch`` / ``chmod 600`` / ``dd of=<path>`` (key on stdin)
+        and replaces the key with the marker on the result's stdout.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    _seed_fdesetup_status(runner=runner, output=_FDESETUP_STATUS_OFF)
+    runner.results[_ENABLE_ARGV_WITH_PLIST] = RunResult(
+        exit_code=0, stdout=_ENABLE_OUTPUT_PLIST, stderr="",
+    )
+    manager = MacosEncryptionManager(
+        runner=runner,
+        config=MacosEncryptionManagerConfig(elevated=True),
+    )
+    spec = MacosEncryptionSpec(passphrase="hunter2", user="alice")
+    result = manager.enable_encryption(
+        volume=_BOOT_VOLUME, spec=spec, recovery_key_path="/var/root/fv.key",
+    )
+
+    testbase.assert_equal(result.status, MacosEncryptionActionStatus.SUCCESS)
+    testbase.assert_equal(result.detail, "/var/root/fv.key")
+    testbase.assert_equal(result.command, list(_ENABLE_ARGV_WITH_PLIST))
+    testbase.assert_true("WXYZ-1234-ABCD-5678-EFGH-9012" not in result.stdout)
+    testbase.assert_true("<recovery-key-redacted>" in result.stdout)
+    write_calls = [
+        c for c in runner.calls if c["args"][0] in ("touch", "chmod", "dd")
+    ]
+    testbase.assert_equal([c["args"] for c in write_calls], [
+        ["touch", "/var/root/fv.key"],
+        ["chmod", "600", "/var/root/fv.key"],
+        ["dd", "of=/var/root/fv.key"],
+    ])
+    testbase.assert_equal(
+        write_calls[2]["stdin"], "WXYZ-1234-ABCD-5678-EFGH-9012\n",
+    )
+    for call in write_calls:
+        testbase.assert_equal(call["elevated"], True)
+        testbase.assert_true(
+            "WXYZ-1234-ABCD-5678-EFGH-9012" not in " ".join(call["args"]),
+        )
+    return
+
+
+def test_enable_encryption_without_path_keeps_stdout():
+    """
+        D39: without ``recovery_key_path`` the argv has no
+        ``-outputplist``, nothing is written and the stdout (which
+        carries the recovery key, so the result is sensitive) is
+        returned unchanged.
+    """
+    raw = "Recovery key = 'WXYZ-1234-ABCD-5678-EFGH-9012'\n"
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout=raw, stderr=""),
+    )
+    _seed_fdesetup_status(runner=runner, output=_FDESETUP_STATUS_OFF)
+    manager = MacosEncryptionManager(
+        runner=runner, config=MacosEncryptionManagerConfig(),
+    )
+    spec = MacosEncryptionSpec(passphrase="hunter2", user="alice")
+    result = manager.enable_encryption(volume=_BOOT_VOLUME, spec=spec)
+
+    testbase.assert_equal(result.status, MacosEncryptionActionStatus.SUCCESS)
+    testbase.assert_equal(result.stdout, raw)
+    testbase.assert_equal(
+        result.command, ["fdesetup", "enable", "-user", "alice", "-inputplist"],
+    )
+    testbase.assert_equal(
+        [c for c in runner.calls if c["args"][0] in ("touch", "chmod", "dd")],
+        [],
+    )
+    return
+
+
+def test_enable_encryption_keeps_raw_output_when_no_key_recognised():
+    """
+        D39: when the output has no ``RecoveryKey`` plist string the
+        raw stdout is kept, nothing is written and the result is
+        FAILED ``recovery_key_not_recognised``; a data volume with a
+        path is refused before anything runs.
+    """
+    raw = "FileVault enabled, output in an unexpected form\n"
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    _seed_fdesetup_status(runner=runner, output=_FDESETUP_STATUS_OFF)
+    runner.results[_ENABLE_ARGV_WITH_PLIST] = RunResult(
+        exit_code=0, stdout=raw, stderr="",
+    )
+    manager = MacosEncryptionManager(
+        runner=runner, config=MacosEncryptionManagerConfig(),
+    )
+    spec = MacosEncryptionSpec(passphrase="hunter2", user="alice")
+    result = manager.enable_encryption(
+        volume=_BOOT_VOLUME, spec=spec, recovery_key_path="/var/root/fv.key",
+    )
+
+    testbase.assert_equal(result.status, MacosEncryptionActionStatus.FAILED)
+    testbase.assert_equal(result.detail, "recovery_key_not_recognised")
+    testbase.assert_equal(result.stdout, raw)
+    testbase.assert_equal(
+        [c for c in runner.calls if c["args"][0] in ("touch", "chmod", "dd")],
+        [],
+    )
+
+    data_runner = _MockCommandRunner()
+    data_manager = MacosEncryptionManager(
+        runner=data_runner, config=MacosEncryptionManagerConfig(),
+    )
+    refused = data_manager.enable_encryption(
+        volume=_DATA_VOLUME, spec=spec, recovery_key_path="/var/root/fv.key",
+    )
+    testbase.assert_equal(refused.status, MacosEncryptionActionStatus.FAILED)
+    testbase.assert_equal(refused.detail, "recovery_key_path_invalid")
+    testbase.assert_equal(
+        [c for c in data_runner.calls if c["args"][0] == "diskutil"
+         and c["args"][1] == "apfs"],
+        [],
+    )
     return
 
 
@@ -420,19 +566,33 @@ def test_list_encrypted_volumes_filters_correctly():
 # ----------------------------------------------------------------------
 
 
+_OUTPUT_PLIST = plistlib.dumps(
+    {"RecoveryKey": "ABCD-EFGH-IJKL-MNOP", "EnabledUser": "alice"},
+).decode("utf-8")
+
+
 def test_rotate_key_invokes_fdesetup_changerecovery_for_boot():
     """
-        rotate_key on the boot volume dispatches
-        ``fdesetup changerecovery -personal``.
+        rotate_key on the boot volume dispatches ``fdesetup
+        changerecovery -personal -inputplist -outputplist`` with the
+        credentials plist on stdin (MYT-632, fdesetup(8)), and saves
+        the new key 0600 without returning it.
     """
     runner = _MockCommandRunner(
-        default_result=RunResult(exit_code=0, stdout="ABCD-EFGH", stderr=""),
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
     )
+    runner.results[(
+        "fdesetup", "changerecovery", "-personal",
+        "-inputplist", "-outputplist",
+    )] = RunResult(exit_code=0, stdout=_OUTPUT_PLIST, stderr="")
     manager = MacosEncryptionManager(
         runner=runner,
         config=MacosEncryptionManagerConfig(),
     )
-    result = manager.rotate_key(volume=_BOOT_VOLUME)
+    result = manager.rotate_key(
+        volume=_BOOT_VOLUME, user="alice", passphrase="hunter2",
+        recovery_key_path="/var/root/fv.key",
+    )
 
     testbase.assert_equal(result.status, MacosEncryptionActionStatus.SUCCESS)
     rotate_calls = [
@@ -442,8 +602,16 @@ def test_rotate_key_invokes_fdesetup_changerecovery_for_boot():
     testbase.assert_equal(len(rotate_calls), 1)
     testbase.assert_equal(
         rotate_calls[0]["args"],
-        ["fdesetup", "changerecovery", "-personal"],
+        [
+            "fdesetup", "changerecovery", "-personal",
+            "-inputplist", "-outputplist",
+        ],
     )
+    credentials = plistlib.loads(rotate_calls[0]["stdin"].encode("utf-8"))
+    testbase.assert_equal(
+        credentials, {"Username": "alice", "Password": "hunter2"},
+    )
+    testbase.assert_true("ABCD-EFGH-IJKL-MNOP" not in (result.stdout or ""))
     return
 
 
@@ -454,35 +622,116 @@ def test_rotate_key_invokes_fdesetup_changerecovery_for_boot():
 
 def test_backup_recovery_key_writes_to_path():
     """
-        backup_recovery_key dispatches ``fdesetup showrecoverykey``,
-        captures the recovery key from stdout, then dispatches
-        ``tee <path>`` with the key on stdin.
+        MYT-632: fdesetup(8) cannot reveal the existing personal
+        recovery key (no showrecoverykey), and capturing one would
+        mean rotating it.  backup_recovery_key therefore returns
+        FAILED (not supported), points to rotate_key, and runs
+        nothing, also in dry-run and with elevation.
+    """
+    for config in (
+        MacosEncryptionManagerConfig(elevated=True),
+        MacosEncryptionManagerConfig(dry_run=True),
+    ):
+        runner = _MockCommandRunner(
+            default_result=RunResult(exit_code=0, stdout="", stderr=""),
+        )
+        manager = MacosEncryptionManager(runner=runner, config=config)
+        result = manager.backup_recovery_key(
+            volume=_BOOT_VOLUME, path="/var/backups/fv.key",
+        )
+
+        testbase.assert_equal(
+            result.status, MacosEncryptionActionStatus.FAILED,
+        )
+        testbase.assert_equal(
+            result.detail, "backup_recovery_key_not_supported_on_macos",
+        )
+        testbase.assert_true("cannot reveal" in result.stderr)
+        testbase.assert_true("rotate_key" in result.stderr)
+        testbase.assert_equal(result.command, [])
+        testbase.assert_equal(runner.calls, [])
+    return
+
+
+def test_recovery_key_verbs_need_credentials_and_a_path():
+    """
+        MYT-632: without user / passphrase (``-inputplist`` needs
+        them) or without a destination path (the new key is shown
+        only once) rotate_key returns FAILED and runs nothing.
     """
     runner = _MockCommandRunner()
-    runner.results[("fdesetup", "showrecoverykey")] = RunResult(
-        exit_code=0, stdout="ABCD-EFGH-IJKL\n", stderr="",
-    )
-    runner.results[("tee", "/var/backups/fv.key")] = RunResult(
-        exit_code=0, stdout="ABCD-EFGH-IJKL", stderr="",
-    )
-
     manager = MacosEncryptionManager(
         runner=runner,
         config=MacosEncryptionManagerConfig(),
     )
-    result = manager.backup_recovery_key(
-        volume=_BOOT_VOLUME, path="/var/backups/fv.key",
+    no_credentials = manager.rotate_key(
+        volume=_BOOT_VOLUME, recovery_key_path="/var/root/fv.key",
+    )
+    no_path = manager.rotate_key(
+        volume=_BOOT_VOLUME, user="alice", passphrase="hunter2",
+    )
+
+    testbase.assert_equal(
+        no_credentials.status, MacosEncryptionActionStatus.FAILED,
+    )
+    testbase.assert_equal(no_credentials.detail, "credentials_required")
+    testbase.assert_equal(no_path.status, MacosEncryptionActionStatus.FAILED)
+    testbase.assert_equal(no_path.detail, "recovery_key_path_required")
+    testbase.assert_equal(runner.calls, [])
+    return
+
+
+def test_rotate_key_writes_the_new_key_0600_and_fails_without_it():
+    """
+        MYT-632: rotate_key writes the new key with ``touch``,
+        ``chmod 600`` and ``dd of=<path>`` (key on stdin, never on
+        the result); when the output plist carries no ``RecoveryKey``
+        it returns FAILED and writes no file.
+    """
+    rotate_argv = [
+        "fdesetup", "changerecovery", "-personal",
+        "-inputplist", "-outputplist",
+    ]
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    runner.results[tuple(rotate_argv)] = RunResult(
+        exit_code=0, stdout=_OUTPUT_PLIST, stderr="",
+    )
+    manager = MacosEncryptionManager(
+        runner=runner,
+        config=MacosEncryptionManagerConfig(elevated=True),
+    )
+    result = manager.rotate_key(
+        volume=_BOOT_VOLUME, user="alice", passphrase="hunter2",
+        recovery_key_path="/var/root/fv.key",
     )
 
     testbase.assert_equal(result.status, MacosEncryptionActionStatus.SUCCESS)
-    show_calls = [
-        c for c in runner.calls
-        if c["args"][:2] == ["fdesetup", "showrecoverykey"]
-    ]
-    testbase.assert_equal(len(show_calls), 1)
-    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
-    testbase.assert_equal(len(tee_calls), 1)
-    testbase.assert_equal(tee_calls[0]["stdin"], "ABCD-EFGH-IJKL")
+    testbase.assert_equal(result.stdout, "")
+    testbase.assert_equal([c["args"] for c in runner.calls], [
+        rotate_argv,
+        ["touch", "/var/root/fv.key"],
+        ["chmod", "600", "/var/root/fv.key"],
+        ["dd", "of=/var/root/fv.key"],
+    ])
+    testbase.assert_equal(runner.calls[3]["stdin"], "ABCD-EFGH-IJKL-MNOP\n")
+    for call in runner.calls:
+        testbase.assert_equal(call["elevated"], True)
+
+    empty_runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    empty_manager = MacosEncryptionManager(
+        runner=empty_runner, config=MacosEncryptionManagerConfig(),
+    )
+    missing = empty_manager.rotate_key(
+        volume=_BOOT_VOLUME, user="alice", passphrase="hunter2",
+        recovery_key_path="/var/root/fv.key",
+    )
+    testbase.assert_equal(missing.status, MacosEncryptionActionStatus.FAILED)
+    testbase.assert_equal(missing.detail, "recovery_key_not_in_output_plist")
+    testbase.assert_equal(len(empty_runner.calls), 1)
     return
 
 
@@ -493,8 +742,9 @@ def test_backup_recovery_key_writes_to_path():
 
 def test_unlock_volume_passes_passphrase_via_stdin():
     """
-        unlock_volume dispatches ``diskutil apfs unlockVolume <vol>``
-        with the passphrase delivered via stdin.
+        unlock_volume dispatches ``diskutil apfs unlockVolume <vol>
+        -stdinpassphrase`` with the passphrase delivered via stdin
+        (MYT-632).
     """
     runner = _MockCommandRunner(
         default_result=RunResult(exit_code=0, stdout="", stderr=""),
@@ -517,6 +767,10 @@ def test_unlock_volume_passes_passphrase_via_stdin():
         if c["args"][:3] == ["diskutil", "apfs", "unlockVolume"]
     ]
     testbase.assert_equal(len(unlock_calls), 1)
+    testbase.assert_equal(
+        unlock_calls[0]["args"],
+        ["diskutil", "apfs", "unlockVolume", _DATA_VOLUME, "-stdinpassphrase"],
+    )
     testbase.assert_equal(unlock_calls[0]["stdin"], "hunter2")
     return
 

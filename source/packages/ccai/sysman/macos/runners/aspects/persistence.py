@@ -24,6 +24,46 @@ LOGGER = logging.getLogger(__name__)
 _METADATA_ENTRY_ID_KEY = "macos_persistence.entry_id"
 _METADATA_START_TIME_KEY = "macos_persistence.start_time"
 
+_REDACTED = "<redacted>"
+
+# Arguments whose FOLLOWING argv token is a secret (macOS sysadminctl,
+# dsconfigad, diskutil and openssl spellings).  Compared in lower case.
+# The record written to the sink must not carry these values even when
+# the command itself has to receive them on argv.
+_SECRET_VALUE_FLAGS = frozenset([
+    "-password",
+    "--password",
+    "-newpassword",
+    "-oldpassword",
+    "-adminpassword",
+    "-localpassword",
+    "-passphrase",
+    "-passin",
+    "-passout",
+])
+
+
+def _redact_recorded_command(*, command: list) -> list:
+    """
+        Return a copy of ``command`` with the value that follows any
+        secret-bearing flag replaced by ``"<redacted>"``.
+
+        :param command: The argv that was executed.
+
+        :returns: A new list; ``command`` is left intact.
+    """
+    rtnval: list = []
+    redact_next = False
+    for token in command:
+        if redact_next:
+            rtnval.append(_REDACTED)
+            redact_next = False
+            continue
+        rtnval.append(token)
+        if isinstance(token, str) and token.lower() in _SECRET_VALUE_FLAGS:
+            redact_next = True
+    return rtnval
+
 
 @dataclass
 class MacosPersistenceAspectConfig:
@@ -123,7 +163,7 @@ class MacosPersistenceAspect:
 
         record = {
             "entry_id": entry_id,
-            "command": list(result.command),
+            "command": _redact_recorded_command(command=result.command),
             "cwd": context.cwd,
             "env": logged_env,
             "transport": context.transport,

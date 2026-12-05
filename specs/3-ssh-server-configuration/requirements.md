@@ -283,8 +283,10 @@ on standard macOS hosts where the process does not run as root.
    `remove_sshd_setting`, `add_match_block`, `remove_match_block`,
    `add_authorized_key`, `remove_authorized_key`, `reload_sshd`,
    `test_sshd_config`).
-2. WHEN performing reads THE SYSTEM SHALL pass `elevated=False`
-   regardless of config.
+2. WHEN performing read verbs THE SYSTEM SHALL pass `elevated=False`
+   regardless of config.  The `cat` inside a write verb (of the
+   `sshd_config` / `authorized_keys` it rewrites) runs with the
+   write's elevation (D38, MYT-191).
 3. WHEN `elevated=False` THE SYSTEM SHALL pass `elevated=False` on
    every path.
 4. (Pilot follow-up) Authorized-key writes for the calling user

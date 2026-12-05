@@ -17,19 +17,26 @@
           ``diskutil apfs deleteContainer``).
         * **Volume** — APFS **Volume**
           (``diskutil apfs addVolume`` /
-          ``diskutil apfs deleteVolume`` /
-          ``diskutil apfs resizeContainer``).
+          ``diskutil apfs deleteVolume``).
         * **Disk** — a whole-disk node reported by
           ``diskutil list -plist`` (``disk0``, ``disk1`` etc).
 
         APFS containers have a key property the Linux LVM stack does
         not: every volume in a container shares the container's free
-        space dynamically.  ``resize_volume`` on macOS therefore
-        resizes the *container*, not the volume — the contract verb is
-        the same but the underlying tool changes.  The implementation
-        documents this explicitly so a coordinator that drives
-        ``resize_volume`` on a multi-volume container understands that
-        every sibling volume's effective ceiling moves with it.
+        space dynamically, and an APFS volume has no size of its own
+        (only a quota / reserve, diskutil(8) ``addVolume -quota`` /
+        ``-reserve``).  ``resize_volume`` therefore refuses APFS
+        volumes with ``FAILED`` (MYT-192): resizing the container
+        would change the space of every sibling volume.  The container
+        is resized with the separately named :meth:`resize_container`
+        verb (``diskutil apfs resizeContainer``).
+
+        diskutil(8) also fixes three more limits (MYT-638):
+        ``addVolume`` takes ``-quota`` / ``-reserve`` (no ``-size``);
+        ``createContainer`` takes one device; and the tokens after the
+        ``resizeContainer`` size are partition triplets, so a physical
+        store cannot be added to or removed from a container with it
+        (``add_to_pool`` / ``remove_from_pool`` return ``FAILED``).
 
         See ``specs/3-storage-management/design.md`` for the full
         concept-mapping table.
@@ -225,8 +232,9 @@ class MacosPoolSpec:
                      allocated device id, not by a caller-chosen
                      string.  The name is preserved on the result for
                      the coordinator's audit log.
-        :param disks: Disk identifiers to include at creation
-                      (``["disk2", "disk3"]``).
+        :param disks: The single disk identifier the container is
+                      created on (``["disk2"]``); diskutil(8)
+                      ``createContainer`` takes exactly one device.
         :param resiliency: Recorded for cross-OS-contract parity but
                            ignored on macOS — APFS container
                            resiliency is Apple-managed.
@@ -243,10 +251,12 @@ class MacosVolumeSpec:
 
         :param name: Volume name (the second positional argument to
                      ``diskutil apfs addVolume``).
-        :param size_bytes: Requested size hint.  Mapped onto ``-size
-                           <bytes>B``.  APFS volumes share the
-                           container's free pool, so this is an upper
-                           bound rather than a fixed allocation.
+        :param size_bytes: Volume quota in bytes, mapped onto
+                           ``-quota <bytes>B`` (diskutil(8): APFS
+                           volumes share the container's free space,
+                           so the quota is an upper bound rather than a
+                           fixed allocation).  ``0`` creates the volume
+                           without a quota.
         :param pool: Container id (``disk1``).  Required.  When
                      ``None`` the manager falls back to the config's
                      ``default_container_id``; if that is also ``None``
@@ -421,7 +431,9 @@ class MacosStorageManager(BaseFeatureManager):
     ) -> MacosStorageActionResult:
         """
             Create an APFS volume via ``diskutil apfs addVolume
-            <container> <fstype> <name> -size <bytes>B``.
+            <container> <fstype> <name> -quota <bytes>B`` (MYT-638:
+            diskutil(8) ``addVolume`` has ``-quota`` / ``-reserve``,
+            not ``-size``).
 
             Idempotent: when an APFS volume with the same name already
             exists in the same container with a matching size (within
@@ -448,12 +460,12 @@ class MacosStorageManager(BaseFeatureManager):
             )
             return failed
 
-        size_token = "{}B".format(spec.size_bytes)
         command = [
             _DISKUTIL, "apfs", "addVolume",
             container_id, spec.filesystem, spec.name,
-            "-size", size_token,
         ]
+        if spec.size_bytes is not None and spec.size_bytes > 0:
+            command.extend(["-quota", "{}B".format(spec.size_bytes)])
 
         if self._config.dry_run:
             dry = self._build_result(
@@ -551,49 +563,53 @@ class MacosStorageManager(BaseFeatureManager):
         size_bytes: int,
     ) -> MacosStorageActionResult:
         """
-            Resize the APFS *container* that hosts ``volume_id`` via
-            ``diskutil apfs resizeContainer <container> <size>``.
+            Resize a non-APFS (HFS+) volume via ``diskutil
+            resizeVolume <volume_id> <size>``.
 
-            Note carefully: APFS volumes share their container's free
-            space dynamically.  There is no per-volume resize on APFS
-            — resizing the container is the closest analogue.  Every
-            sibling volume's effective ceiling moves with the
-            container's new size.  See ``design.md`` § "APFS shared
-            sizing" for the full discussion.
+            MYT-192: an APFS volume has no size of its own; diskutil(8)
+            ``apfs resizeContainer`` resizes the whole container shared
+            by every volume in it.  ``resize_volume`` therefore returns
+            ``FAILED`` for an APFS volume without running anything; use
+            :meth:`resize_container` to resize the container.
 
-            For HFS+ volumes the implementation falls back to
-            ``diskutil resizeVolume <volume_id> <size>``.
+            Idempotent: when the volume's current size is within
+            :data:`_RESIZE_TOLERANCE_BYTES` of ``size_bytes``, returns
+            ``SKIPPED``.
 
-            Idempotent: when the resolved target's current size is
-            within :data:`_RESIZE_TOLERANCE_BYTES` of ``size_bytes``,
-            returns ``SKIPPED``.
-
-            :param volume_id: APFS / HFS volume id.
-            :param size_bytes: Requested new container size in bytes.
+            :param volume_id: HFS+ volume id.
+            :param size_bytes: Requested new volume size in bytes.
 
             :returns: The :class:`MacosStorageActionResult`.
         """
         existing = self._lookup_volume_by_id(volume_id=volume_id)
         size_token = "{}B".format(size_bytes)
+        command = [_DISKUTIL, "resizeVolume", volume_id, size_token]
 
         if existing is not None and existing.pool is not None:
-            container_id = existing.pool
-            command = [
-                _DISKUTIL, "apfs", "resizeContainer",
-                container_id, size_token,
-            ]
-            target_value = container_id
-        else:
-            container_id = None
-            command = [_DISKUTIL, "resizeVolume", volume_id, size_token]
-            target_value = volume_id
+            refused = self._build_result(
+                status=MacosStorageActionStatus.FAILED,
+                command=[],
+                target=volume_id,
+                pool=existing.pool,
+                volume=volume_id,
+                message=(
+                    "volume {} is an APFS volume of container {}: APFS "
+                    "volumes have no size of their own; use "
+                    "resize_container to resize the container (this "
+                    "changes the space of every volume in it)".format(
+                        volume_id, existing.pool,
+                    )
+                ),
+                stderr="apfs_volume_resize_not_supported",
+            )
+            return refused
 
         if self._config.dry_run:
             dry = self._build_result(
                 status=MacosStorageActionStatus.DRY_RUN,
                 command=command,
-                target=target_value,
-                pool=container_id,
+                target=volume_id,
+                pool=None,
                 volume=volume_id,
             )
             return dry
@@ -614,8 +630,8 @@ class MacosStorageManager(BaseFeatureManager):
             skipped = self._build_result(
                 status=MacosStorageActionStatus.SKIPPED,
                 command=command,
-                target=target_value,
-                pool=container_id,
+                target=volume_id,
+                pool=None,
                 volume=volume_id,
                 message=(
                     "volume {} already at {} bytes".format(
@@ -627,11 +643,103 @@ class MacosStorageManager(BaseFeatureManager):
 
         rtnval = self._dispatch_storage_write(
             command=command,
-            target=target_value,
-            pool=container_id,
+            target=volume_id,
+            pool=None,
             volume=volume_id,
         )
         return rtnval
+
+    def resize_container(
+        self,
+        container_id: str,
+        size_bytes: int,
+    ) -> MacosStorageActionResult:
+        """
+            Resize an APFS container via ``diskutil apfs
+            resizeContainer <container> <size>B`` (MYT-192).
+
+            The container's space is shared by every volume in it, so
+            this changes the space available to all of them.  A
+            ``size_bytes`` of ``0`` asks diskutil to grow the container
+            into all available adjacent free space (diskutil(8)).
+
+            Idempotent: when the container's ``CapacityCeiling`` is
+            within :data:`_RESIZE_TOLERANCE_BYTES` of ``size_bytes``,
+            returns ``SKIPPED``.
+
+            :param container_id: APFS container reference (``disk1``).
+            :param size_bytes: Requested container size in bytes, or
+                               ``0`` to fill the free space.
+
+            :returns: The :class:`MacosStorageActionResult`.
+        """
+        if size_bytes == 0:
+            size_token = "0"
+        else:
+            size_token = "{}B".format(size_bytes)
+        command = [
+            _DISKUTIL, "apfs", "resizeContainer", container_id, size_token,
+        ]
+
+        if self._config.dry_run:
+            dry = self._build_result(
+                status=MacosStorageActionStatus.DRY_RUN,
+                command=command,
+                target=container_id,
+                pool=container_id,
+            )
+            return dry
+
+        payload = self._run_diskutil_json(
+            command=[_DISKUTIL, "apfs", "list", "-plist"],
+        )
+        container = None
+        if payload is not None:
+            container = _find_apfs_container(
+                payload=payload, container_id=container_id,
+            )
+        if container is None:
+            failed = self._build_result(
+                status=MacosStorageActionStatus.FAILED,
+                command=command,
+                target=container_id,
+                pool=container_id,
+                message="APFS container {} does not exist".format(
+                    container_id,
+                ),
+                stderr="missing container",
+            )
+            return failed
+
+        current_ceiling = _coerce_int(
+            raw_value=container.get("CapacityCeiling", 0),
+        )
+        size_delta = abs(current_ceiling - size_bytes)
+        if size_bytes > 0 and size_delta <= _RESIZE_TOLERANCE_BYTES:
+            skipped = self._build_result(
+                status=MacosStorageActionStatus.SKIPPED,
+                command=command,
+                target=container_id,
+                pool=container_id,
+                message="APFS container {} already at {} bytes".format(
+                    container_id, current_ceiling,
+                ),
+            )
+            return skipped
+
+        result = self._dispatch_storage_write(
+            command=command,
+            target=container_id,
+            pool=container_id,
+        )
+        if result.status == MacosStorageActionStatus.SUCCESS:
+            advisory = (
+                "APFS container {} was resized; every volume in the "
+                "container shares the new size".format(container_id)
+            )
+            result.message = advisory
+            result.detail = advisory
+        return result
 
     # ------------------------------------------------------------------
     # Write verbs — pools (containers)
@@ -643,7 +751,11 @@ class MacosStorageManager(BaseFeatureManager):
     ) -> MacosStorageActionResult:
         """
             Create an APFS container via ``diskutil apfs
-            createContainer <disks...>``.
+            createContainer <disk>``.
+
+            MYT-638: diskutil(8) ``createContainer`` takes exactly one
+            device; a spec with any other number of disks returns
+            ``FAILED`` without running anything.
 
             Idempotent: when one of the listed disks is already a
             Physical Store of an existing container, returns
@@ -658,6 +770,20 @@ class MacosStorageManager(BaseFeatureManager):
         command = (
             [_DISKUTIL, "apfs", "createContainer"] + list(spec.disks)
         )
+
+        if len(spec.disks) != 1:
+            refused = self._build_result(
+                status=MacosStorageActionStatus.FAILED,
+                command=[],
+                target=spec.name,
+                pool=spec.name,
+                message=(
+                    "diskutil apfs createContainer takes exactly one "
+                    "device; got {}".format(len(spec.disks))
+                ),
+                stderr="create_container_needs_one_device",
+            )
+            return refused
 
         if self._config.dry_run:
             dry = self._build_result(
@@ -750,53 +876,29 @@ class MacosStorageManager(BaseFeatureManager):
         disk_id: str,
     ) -> MacosStorageActionResult:
         """
-            Add ``disk_id`` to an APFS container via ``diskutil apfs
-            resizeContainer <pool> 0 <new-disk>`` (the magic ``0``
-            tells diskutil to keep the container's current size while
-            adding the new physical store).
+            Not supported on APFS (MYT-638): always returns ``FAILED``
+            without running anything.
 
-            Idempotent: when ``disk_id`` is already a Physical Store of
-            ``pool_name``, returns ``SKIPPED``.
+            diskutil(8) has no verb that adds a physical store to an
+            existing APFS container; the tokens after the
+            ``resizeContainer`` size are partition triplets (format,
+            name, size), not stores.
 
             :param pool_name: APFS container id.
             :param disk_id: Disk identifier (``disk2``).
 
-            :returns: The :class:`MacosStorageActionResult`.
+            :returns: A ``FAILED`` :class:`MacosStorageActionResult`.
         """
-        command = [
-            _DISKUTIL, "apfs", "resizeContainer",
-            pool_name, "0", disk_id,
-        ]
-
-        if self._config.dry_run:
-            dry = self._build_result(
-                status=MacosStorageActionStatus.DRY_RUN,
-                command=command,
-                target=disk_id,
-                pool=pool_name,
-            )
-            return dry
-
-        if self._disk_in_container(
-            container_id=pool_name, disk_id=disk_id,
-        ):
-            skipped = self._build_result(
-                status=MacosStorageActionStatus.SKIPPED,
-                command=command,
-                target=disk_id,
-                pool=pool_name,
-                message=(
-                    "disk {} is already a physical store of {}".format(
-                        disk_id, pool_name,
-                    )
-                ),
-            )
-            return skipped
-
-        rtnval = self._dispatch_storage_write(
-            command=command,
+        rtnval = self._build_result(
+            status=MacosStorageActionStatus.FAILED,
+            command=[],
             target=disk_id,
             pool=pool_name,
+            message=(
+                "add_to_pool is not supported on APFS: diskutil cannot "
+                "add a physical store to an existing container"
+            ),
+            stderr="not_supported_on_apfs",
         )
         return rtnval
 
@@ -806,71 +908,30 @@ class MacosStorageManager(BaseFeatureManager):
         disk_id: str,
     ) -> MacosStorageActionResult:
         """
-            Remove ``disk_id`` from an APFS container via ``diskutil
-            apfs resizeContainer <pool> 0 -none <disk_id>``.
+            Not supported on APFS (MYT-638): always returns ``FAILED``
+            without running anything.
 
-            Documented limitation: APFS containers do not generally
-            permit removing a physical store while the container is in
-            use.  ``diskutil`` enforces the constraint server-side; on
-            failure this method surfaces the runner's stderr verbatim.
-            Coordinators that need guaranteed eviction should drain
-            volumes first.
-
-            Idempotent: when ``disk_id`` is not currently a Physical
-            Store of ``pool_name``, returns ``SKIPPED``.  On
-            ``SUCCESS`` the result's ``message`` carries a data-loss
-            advisory.
+            diskutil(8) has no verb that removes a physical store from
+            an APFS container; ``resizeContainer`` only resizes it (the
+            tokens after the size are partition triplets).
 
             :param pool_name: APFS container id.
             :param disk_id: Disk identifier.
 
-            :returns: The :class:`MacosStorageActionResult`.
+            :returns: A ``FAILED`` :class:`MacosStorageActionResult`.
         """
-        command = [
-            _DISKUTIL, "apfs", "resizeContainer",
-            pool_name, "0", "-none", disk_id,
-        ]
-
-        if self._config.dry_run:
-            dry = self._build_result(
-                status=MacosStorageActionStatus.DRY_RUN,
-                command=command,
-                target=disk_id,
-                pool=pool_name,
-            )
-            return dry
-
-        if not self._disk_in_container(
-            container_id=pool_name, disk_id=disk_id,
-        ):
-            skipped = self._build_result(
-                status=MacosStorageActionStatus.SKIPPED,
-                command=command,
-                target=disk_id,
-                pool=pool_name,
-                message=(
-                    "disk {} is not a physical store of {}".format(
-                        disk_id, pool_name,
-                    )
-                ),
-            )
-            return skipped
-
-        result = self._dispatch_storage_write(
-            command=command,
+        rtnval = self._build_result(
+            status=MacosStorageActionStatus.FAILED,
+            command=[],
             target=disk_id,
             pool=pool_name,
+            message=(
+                "remove_from_pool is not supported on APFS: diskutil "
+                "cannot remove a physical store from a container"
+            ),
+            stderr="not_supported_on_apfs",
         )
-        if result.status == MacosStorageActionStatus.SUCCESS:
-            advisory = (
-                "disk {} was removed from APFS container {}; the "
-                "physical-store association has been wiped".format(
-                    disk_id, pool_name,
-                )
-            )
-            result.message = advisory
-            result.detail = advisory
-        return result
+        return rtnval
 
     # ------------------------------------------------------------------
     # Internal helpers
@@ -981,29 +1042,6 @@ class MacosStorageManager(BaseFeatureManager):
             return rtnval
         rtnval = _container_in_apfs_payload(
             payload=payload, container_id=container_id,
-        )
-        return rtnval
-
-    def _disk_in_container(
-        self,
-        *,
-        container_id: str,
-        disk_id: str,
-    ) -> bool:
-        """
-            Return True when ``diskutil apfs list`` reports ``disk_id``
-            as a Physical Store of ``container_id``.
-        """
-        payload = self._run_diskutil_json(
-            command=[_DISKUTIL, "apfs", "list", "-plist"],
-        )
-        if payload is None:
-            rtnval = False
-            return rtnval
-        rtnval = _disk_in_apfs_container(
-            payload=payload,
-            container_id=container_id,
-            disk_id=disk_id,
         )
         return rtnval
 
@@ -1213,9 +1251,9 @@ def _parse_diskutil_apfs_list(*, payload: dict) -> list:
         - ``"Containers"``: list of container dicts, each with:
             - ``"ContainerReference"``: ``"disk1"``.
             - ``"Volumes"``: list of volume dicts with
-              ``DeviceIdentifier``, ``Name``, ``CapacityCeiling``,
-              ``CapacityInUse``, ``MountPoint``, ``MountedStatus``,
-              ``FilesystemType``, etc.
+              ``DeviceIdentifier``, ``Name``, ``CapacityQuota``,
+              ``CapacityReserve``, ``CapacityInUse``, ``Roles``, etc.
+              (``CapacityCeiling`` is a container key).
             - ``"PhysicalStores"``: list of physical-store dicts.
 
         :param payload: Parsed JSON.
@@ -1242,9 +1280,17 @@ def _parse_diskutil_apfs_list(*, payload: dict) -> list:
             if len(volume_id) == 0:
                 continue
             name_value = volume.get("Name", volume_id)
-            size_bytes = _coerce_int(
-                raw_value=volume.get("CapacityCeiling", 0),
-            )
+            # MYT-638: an APFS volume's size is its quota
+            # (``CapacityQuota``, 0 = none).  ``CapacityCeiling`` on a
+            # volume dict is still read when no quota key is present.
+            if "CapacityQuota" in volume:
+                size_bytes = _coerce_int(
+                    raw_value=volume.get("CapacityQuota", 0),
+                )
+            else:
+                size_bytes = _coerce_int(
+                    raw_value=volume.get("CapacityCeiling", 0),
+                )
             used_bytes = _coerce_optional_int(
                 raw_value=volume.get("CapacityInUse"),
             )
@@ -1334,6 +1380,30 @@ def _parse_diskutil_list_volumes(
                 health_status=None,
             )
             rtnval.append(info)
+    return rtnval
+
+
+def _find_apfs_container(
+    *,
+    payload: dict,
+    container_id: str,
+) -> Optional[dict]:
+    """
+        Return the container dict of ``payload`` (parsed ``diskutil
+        apfs list -plist``) whose ``ContainerReference`` is
+        ``container_id``, or ``None``.
+    """
+    containers = payload.get("Containers", [])
+    if not isinstance(containers, list):
+        rtnval: Optional[dict] = None
+        return rtnval
+    rtnval = None
+    for container in containers:
+        if not isinstance(container, dict):
+            continue
+        if container.get("ContainerReference", "") == container_id:
+            rtnval = container
+            break
     return rtnval
 
 

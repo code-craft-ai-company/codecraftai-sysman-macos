@@ -13,6 +13,8 @@ from ccai import testbase
 
 from ccai.interfaces.icommandrunner import RunResult
 
+from ccai.sysman.common.featurebase import FeatureConfig
+
 from ccai.sysman.macos.bootloadermanagement import (
     MacosBootEntryKind,
     MacosBootEntrySpec,
@@ -481,3 +483,55 @@ def test_failed_command_surfaces_stderr():
         "bless: insufficient privileges" in (result.stderr or ""),
         True,
     )
+
+
+
+# ----------------------------------------------------------------------
+# MYT-484: the manager is usable with the default (omitted) config
+# ----------------------------------------------------------------------
+
+
+def test_default_config_is_the_typed_config():
+    """
+        MYT-484: constructing the manager without a config yields the
+        typed config, so feature-specific fields can be read.
+    """
+    manager = MacosBootloaderManager(runner=_MockCommandRunner())
+
+    testbase.assert_true(isinstance(manager.config, MacosBootloaderManagerConfig))
+    testbase.assert_equal(
+        manager.config.default_volume, MacosBootloaderManagerConfig().default_volume,
+    )
+    testbase.assert_equal(manager.config.dry_run, False)
+    testbase.assert_equal(manager.config.elevated, False)
+    return
+
+
+def test_plain_feature_config_is_promoted_to_the_typed_config():
+    """
+        MYT-484: a base ``FeatureConfig`` keeps its ``dry_run`` /
+        ``elevated`` flags and gains the feature defaults.
+    """
+    manager = MacosBootloaderManager(
+        runner=_MockCommandRunner(),
+        config=FeatureConfig(dry_run=True, elevated=True),
+    )
+
+    testbase.assert_true(isinstance(manager.config, MacosBootloaderManagerConfig))
+    testbase.assert_equal(manager.config.dry_run, True)
+    testbase.assert_equal(manager.config.elevated, True)
+    testbase.assert_equal(
+        manager.config.default_volume, MacosBootloaderManagerConfig().default_volume,
+    )
+    return
+
+
+def test_typed_config_is_kept_as_given():
+    """
+        MYT-484: a typed config passed by the caller is used as is.
+    """
+    config = MacosBootloaderManagerConfig(elevated=True)
+    manager = MacosBootloaderManager(runner=_MockCommandRunner(), config=config)
+
+    testbase.assert_true(manager.config is config)
+    return

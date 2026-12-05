@@ -93,12 +93,23 @@
     Elevation policy:
         Write verbs (``add_zone``, ``remove_zone``,
         ``add_record``, ``remove_record``, ``reload_zone``)
-        honour ``config.elevated``.  Reads (``list_zones``,
-        ``list_records``, ``get_zone_status``) never elevate.
+        honour ``config.elevated``, and so do the reads and
+        probes that feed them (``cat`` / ``test -e`` of
+        ``named.conf`` and the zone file).  Read verbs
+        (``list_zones``, ``list_records``, ``get_zone_status``)
+        never elevate.
+
+    Failed validation (MYT-631):
+        When ``named-checkconf`` / ``named-checkzone`` rejects
+        what ``add_zone`` wrote, the rejected files are kept as
+        ``<named.conf>.rejected`` and ``<zone file>.rejected``
+        for inspection, ``named.conf`` is restored and the zone
+        file is restored (or removed when the verb created it).
 """
 
 import datetime
 import os
+import re
 
 from dataclasses import dataclass
 from typing import Optional
@@ -108,6 +119,11 @@ from ccai.sysman.common.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+)
+
+from ccai.sysman.macos.writesafety import (
+    READ_FAILED_MESSAGE,
+    read_failure_means_missing,
 )
 
 
@@ -136,6 +152,17 @@ _DEFAULT_SOA_REFRESH = 3600
 _DEFAULT_SOA_RETRY = 600
 _DEFAULT_SOA_EXPIRE = 1209600
 _DEFAULT_SOA_MINIMUM = 86400
+
+# Address given to the seeded ``ns1`` name server when the zone spec
+# does not carry one.  BIND refuses to load a zone whose in-zone NS
+# target has no address record, so the seed must hold one (MYT-631,
+# as the Ubuntu manager).
+_DEFAULT_NAME_SERVER_ADDRESS = "127.0.0.1"
+
+_ADDRESS_PATTERN = re.compile(r"^[0-9A-Fa-f:.]+\Z")
+
+# Suffix of the copies a rejected add_zone leaves for inspection.
+_REJECTED_SUFFIX = ".rejected"
 
 _VALID_RECORD_TYPES = (
     "A", "AAAA", "CNAME", "MX", "TXT", "SRV", "PTR", "NS", "SOA",
@@ -224,12 +251,20 @@ class MacosDnsZoneSpec:
                                   with the Windows
                                   AD-integrated zones.  macOS
                                   ignores this field.
+        :param name_server_address: IPv4 or IPv6 address published
+                                    for the seeded ``ns1.<name>.``
+                                    name server.  When ``None`` the
+                                    loopback address ``127.0.0.1``
+                                    is used as a placeholder so the
+                                    new zone loads; replace it with
+                                    the server's real address.
     """
     name: str
     zone_type: str = "primary"
     zone_file: Optional[str] = None
     allow_update: bool = False
     replication_scope: Optional[str] = None
+    name_server_address: Optional[str] = None
 
 
 @dataclass
@@ -431,6 +466,20 @@ class MacosDnsServerManager(BaseFeatureManager):
         zone_file_path = self._zone_file_path(name=name, spec=spec)
         write_command = [_TEE, cfg.named_conf]
 
+        address_problem = _find_name_server_address_problem(
+            address=spec.name_server_address,
+        )
+        if address_problem is not None:
+            failed = self._build_result(
+                status=MacosDnsActionStatus.FAILED,
+                zone=name,
+                record_name=None,
+                command=write_command,
+                message=address_problem,
+                stderr=address_problem,
+            )
+            return failed
+
         if self._config.dry_run:
             dry = self._build_result(
                 status=MacosDnsActionStatus.DRY_RUN,
@@ -440,12 +489,26 @@ class MacosDnsServerManager(BaseFeatureManager):
             )
             return dry
 
-        existing_local = self._read_file(path=cfg.named_conf)
+        existing_local, read_failure = self._read_for_write(
+            path=cfg.named_conf,
+        )
+        if read_failure is not None:
+            failed = self._wrap_failure(
+                run_result=read_failure,
+                command=[_CAT, cfg.named_conf],
+                zone=name,
+                record_name=None,
+                message=READ_FAILED_MESSAGE,
+            )
+            return failed
+
         existing_local_text = "" if existing_local is None else existing_local
         block_present = _sentinel_block_present(
             content=existing_local_text, name=name,
         )
-        zone_file_present = self._path_exists(path=zone_file_path)
+        zone_file_present = self._path_exists(
+            path=zone_file_path, elevated=self._config.elevated,
+        )
 
         if block_present and zone_file_present:
             skipped = self._build_result(
@@ -466,7 +529,26 @@ class MacosDnsServerManager(BaseFeatureManager):
             block_body=zone_block,
         )
 
-        zone_file_body = _render_initial_zone_file(name=name)
+        # The zone file is rewritten below; keep its current content
+        # so a rejected configuration can be rolled back (MYT-631).
+        previous_zone_text: Optional[str] = None
+        if zone_file_present:
+            previous_zone_text, zone_read_failure = self._read_for_write(
+                path=zone_file_path,
+            )
+            if zone_read_failure is not None:
+                failed = self._wrap_failure(
+                    run_result=zone_read_failure,
+                    command=[_CAT, zone_file_path],
+                    zone=name,
+                    record_name=None,
+                    message=READ_FAILED_MESSAGE,
+                )
+                return failed
+
+        zone_file_body = _render_initial_zone_file(
+            name=name, name_server_address=spec.name_server_address,
+        )
 
         local_write_result = self._runner.run(
             list(write_command),
@@ -490,19 +572,49 @@ class MacosDnsServerManager(BaseFeatureManager):
             stdin=zone_file_body,
         )
         if zone_write_result.exit_code != 0:
+            failure_message = "tee zone file failed"
+            rollback_problem = self._roll_back_add_zone(
+                named_conf=cfg.named_conf,
+                previous_local=existing_local_text,
+                zone_file_path=zone_file_path,
+                previous_zone_text=previous_zone_text,
+                rejected_files=None,
+            )
+            if rollback_problem is not None:
+                failure_message = "{}; {}".format(
+                    failure_message, rollback_problem,
+                )
             failed = self._wrap_failure(
                 run_result=zone_write_result,
                 command=zone_write_command,
                 zone=name,
                 record_name=None,
-                message="tee zone file failed",
+                message=failure_message,
             )
             return failed
 
+        # A rejected configuration is taken back out (MYT-631): left
+        # in place, named would keep a stanza for a zone it refuses to
+        # load and the next add_zone would report SKIPPED.  The
+        # rejected files stay next to the originals as *.rejected.
         validation_failure = self._validate_configuration(
             zone_name=name, zone_file_path=zone_file_path,
         )
         if validation_failure is not None:
+            rollback_problem = self._roll_back_add_zone(
+                named_conf=cfg.named_conf,
+                previous_local=existing_local_text,
+                zone_file_path=zone_file_path,
+                previous_zone_text=previous_zone_text,
+                rejected_files=[
+                    (cfg.named_conf, new_local),
+                    (zone_file_path, zone_file_body),
+                ],
+            )
+            if rollback_problem is not None:
+                validation_failure = "{}; {}".format(
+                    validation_failure, rollback_problem,
+                )
             failed = self._build_result(
                 status=MacosDnsActionStatus.FAILED,
                 zone=name,
@@ -566,12 +678,26 @@ class MacosDnsServerManager(BaseFeatureManager):
             )
             return dry
 
-        existing_local = self._read_file(path=cfg.named_conf)
+        existing_local, read_failure = self._read_for_write(
+            path=cfg.named_conf,
+        )
+        if read_failure is not None:
+            failed = self._wrap_failure(
+                run_result=read_failure,
+                command=[_CAT, cfg.named_conf],
+                zone=name,
+                record_name=None,
+                message=READ_FAILED_MESSAGE,
+            )
+            return failed
+
         existing_local_text = "" if existing_local is None else existing_local
         block_present = _sentinel_block_present(
             content=existing_local_text, name=name,
         )
-        zone_file_present = self._path_exists(path=zone_file_path)
+        zone_file_present = self._path_exists(
+            path=zone_file_path, elevated=self._config.elevated,
+        )
 
         if not block_present and not zone_file_present:
             skipped = self._build_result(
@@ -704,7 +830,9 @@ class MacosDnsServerManager(BaseFeatureManager):
             )
             return dry
 
-        existing = self._read_file(path=zone_file_path)
+        existing = self._read_file(
+            path=zone_file_path, elevated=self._config.elevated,
+        )
         if existing is None:
             failed = self._build_result(
                 status=MacosDnsActionStatus.FAILED,
@@ -817,7 +945,9 @@ class MacosDnsServerManager(BaseFeatureManager):
             )
             return dry
 
-        existing = self._read_file(path=zone_file_path)
+        existing = self._read_file(
+            path=zone_file_path, elevated=self._config.elevated,
+        )
         if existing is None:
             skipped = self._build_result(
                 status=MacosDnsActionStatus.SKIPPED,
@@ -953,7 +1083,7 @@ class MacosDnsServerManager(BaseFeatureManager):
         cfg = self._typed_config()
         rtnval: list = []
 
-        local_content = self._read_file(path=cfg.named_conf)
+        local_content = self._read_file(path=cfg.named_conf, elevated=False)
         if local_content is not None:
             managed_blocks = _parse_managed_zone_blocks(
                 content=local_content,
@@ -962,7 +1092,7 @@ class MacosDnsServerManager(BaseFeatureManager):
                 zone_file = managed.get("zone_file")
                 record_count: Optional[int] = None
                 if zone_file is not None and len(zone_file) > 0:
-                    body = self._read_file(path=zone_file)
+                    body = self._read_file(path=zone_file, elevated=False)
                     if body is not None:
                         records = _parse_zone_records(content=body)
                         record_count = len(records)
@@ -1123,34 +1253,162 @@ class MacosDnsServerManager(BaseFeatureManager):
         rtnval = "{}/db.{}".format(cfg.zone_dir, name)
         return rtnval
 
-    def _read_file(self, *, path: str) -> Optional[str]:
+    def _read_file(self, *, path: str, elevated: bool) -> Optional[str]:
         """
             Read a file via ``cat``.
 
             :param path: The absolute path to read.
+            :param elevated: ``False`` for a read verb; the write's
+                             elevation (``config.elevated``) when the
+                             read feeds a write verb (D38).
 
             :returns: The file contents on success; ``None``
                       when the file is missing or unreadable.
         """
         command = [_CAT, path]
-        run_result = self._runner.run(list(command), elevated=False)
+        run_result = self._runner.run(list(command), elevated=elevated)
         if run_result.exit_code != 0:
             rtnval: Optional[str] = None
             return rtnval
         rtnval = run_result.stdout
         return rtnval
 
-    def _path_exists(self, *, path: str) -> bool:
+    def _path_exists(self, *, path: str, elevated: bool) -> bool:
         """
             Probe a path's existence via ``test -e``.
 
             :param path: The absolute path.
+            :param elevated: The elevation of the write verb the probe
+                             feeds (D38).
 
             :returns: True when ``test -e`` exits zero.
         """
         command = [_TEST, "-e", path]
-        run_result = self._runner.run(list(command), elevated=False)
+        run_result = self._runner.run(list(command), elevated=elevated)
         rtnval = run_result.exit_code == 0
+        return rtnval
+
+    def _read_for_write(self, *, path: str) -> tuple:
+        """
+            Read the file a write verb is about to rewrite.
+
+            Unlike :meth:`_read_file` this tells a missing file apart
+            from a read that failed for another reason (permission
+            denied, transport failure): only the former may be
+            treated as an empty starting point, because the verb
+            writes the whole file back.
+
+            The read feeds the write, so it runs with the write's
+            elevation (``config.elevated``, D38); read verbs never
+            elevate.
+
+            :param path: The absolute path to read.
+
+            :returns: ``(content, failure)``.  ``content`` is the
+                      file text, or ``None`` when the file is
+                      missing.  ``failure`` is the failed
+                      ``RunResult`` when the current content could
+                      not be determined, else ``None``.
+        """
+        command = [_CAT, path]
+        run_result = self._runner.run(
+            list(command), elevated=self._config.elevated,
+        )
+        if run_result.exit_code == 0:
+            rtnval = (run_result.stdout, None)
+            return rtnval
+        if read_failure_means_missing(run_result=run_result):
+            rtnval = (None, None)
+            return rtnval
+        rtnval = (None, run_result)
+        return rtnval
+
+    def _roll_back_add_zone(
+        self,
+        *,
+        named_conf: str,
+        previous_local: str,
+        zone_file_path: str,
+        previous_zone_text: Optional[str],
+        rejected_files: Optional[list],
+    ) -> Optional[str]:
+        """
+            Undo the writes of a failed :meth:`add_zone` (MYT-631).
+
+            When ``rejected_files`` is given (failed validation) each
+            rejected text is first written to ``<path>.rejected`` so
+            the operator can inspect what BIND refused.  Then the
+            previous ``named.conf`` content is put back and the zone
+            file is restored to its previous content, or removed when
+            the verb created it.
+
+            :param named_conf: Path of ``named.conf``.
+            :param previous_local: Its content before the verb ran
+                                   (``""`` when it did not exist).
+            :param zone_file_path: Path of the zone-data file.
+            :param previous_zone_text: The zone file's content before
+                                       the verb ran, or ``None`` when
+                                       the verb created it.
+            :param rejected_files: ``[(path, text), ...]`` to keep as
+                                   ``<path>.rejected``, or ``None``.
+
+            :returns: ``None`` when the rollback succeeded; otherwise
+                      a message naming the steps that failed.
+        """
+        problems: list = []
+
+        if rejected_files is not None:
+            for rejected_path, rejected_text in rejected_files:
+                keep_command = [_TEE, rejected_path + _REJECTED_SUFFIX]
+                keep_result = self._runner.run(
+                    list(keep_command),
+                    elevated=self._config.elevated,
+                    stdin=rejected_text,
+                )
+                if keep_result.exit_code != 0:
+                    problems.append(
+                        "could not keep {}: {}".format(
+                            keep_command[1], keep_result.stderr,
+                        ),
+                    )
+
+        restore_command = [_TEE, named_conf]
+        restore_result = self._runner.run(
+            list(restore_command),
+            elevated=self._config.elevated,
+            stdin=previous_local,
+        )
+        if restore_result.exit_code != 0:
+            problems.append(
+                "rollback of named.conf failed: {}".format(
+                    restore_result.stderr,
+                ),
+            )
+
+        if previous_zone_text is None:
+            zone_command = [_RM, "-f", zone_file_path]
+            zone_result = self._runner.run(
+                list(zone_command),
+                elevated=self._config.elevated,
+            )
+        else:
+            zone_command = [_TEE, zone_file_path]
+            zone_result = self._runner.run(
+                list(zone_command),
+                elevated=self._config.elevated,
+                stdin=previous_zone_text,
+            )
+        if zone_result.exit_code != 0:
+            problems.append(
+                "rollback of the zone file failed: {}".format(
+                    zone_result.stderr,
+                ),
+            )
+
+        if len(problems) == 0:
+            rtnval: Optional[str] = None
+            return rtnval
+        rtnval = "; ".join(problems)
         return rtnval
 
     def _validate_configuration(
@@ -1441,9 +1699,52 @@ def _map_zone_type(*, zone_type: str) -> str:
     return rtnval
 
 
-def _render_initial_zone_file(*, name: str) -> str:
+def _find_name_server_address_problem(
+    *,
+    address: Optional[str],
+) -> Optional[str]:
+    """
+        Check :attr:`MacosDnsZoneSpec.name_server_address` before it is
+        rendered into the zone file.
+
+        :param address: The caller-supplied address, or ``None``.
+
+        :returns: ``None`` when valid (or absent); an error message
+                  otherwise.
+    """
+    if address is None:
+        rtnval: Optional[str] = None
+        return rtnval
+    if not isinstance(address, str):
+        rtnval = "spec.name_server_address must be a string"
+        return rtnval
+    if _ADDRESS_PATTERN.match(address) is None:
+        rtnval = "spec.name_server_address must be an IP address"
+        return rtnval
+    rtnval = None
+    return rtnval
+
+
+def _render_initial_zone_file(
+    *,
+    name: str,
+    name_server_address: Optional[str] = None,
+) -> str:
     """
         Render an empty zone-data file body for ``name``.
+
+        The body holds a ``$TTL`` directive, a stub SOA record
+        (``ns1.<name>.`` as the primary name server), a single ``NS``
+        record pointing at ``ns1`` and the address record of ``ns1``
+        (MYT-631, as the Ubuntu manager).  The address record is
+        required: ``named-checkzone`` and ``named`` refuse a zone
+        whose in-zone NS target has no A or AAAA record.
+
+        :param name: The zone name.
+        :param name_server_address: Address of ``ns1``; the loopback
+                                    placeholder when ``None``.
+
+        :returns: The zone-data file body.
     """
     today_serial = _today_serial()
 
@@ -1478,6 +1779,17 @@ def _render_initial_zone_file(*, name: str) -> str:
     )
     lines.append(";")
     lines.append("@       IN      NS      ns1.{}.".format(name))
+    if name_server_address is None or len(name_server_address) == 0:
+        address = _DEFAULT_NAME_SERVER_ADDRESS
+    else:
+        address = name_server_address
+    if ":" in address:
+        address_type = "AAAA"
+    else:
+        address_type = "A"
+    lines.append(
+        "ns1     IN      {}       {}".format(address_type, address),
+    )
     rtnval = "\n".join(lines) + "\n"
     return rtnval
 

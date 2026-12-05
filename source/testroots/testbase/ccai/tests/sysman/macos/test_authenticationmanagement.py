@@ -499,7 +499,8 @@ def test_writes_elevate():
 
 def test_reads_never_elevate():
     """
-        Reads invoke the runner with ``elevated=False``.
+        Read verbs invoke the runner with ``elevated=False`` (D38: only
+        reads that feed a write elevate).
     """
     runner = _build_default_runner()
     manager = _build_manager(runner=runner, elevated=True)
@@ -649,4 +650,80 @@ def test_query_error_raised_for_unexpected_failure():
     except MacosAuthenticationQueryError:
         raised = True
     testbase.assert_true(raised)
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-191: an unreadable PAM file is not treated as an absent one
+# ----------------------------------------------------------------------
+
+
+def test_disable_method_fails_when_a_pam_file_cannot_be_read():
+    """
+        MYT-191: when one PAM file exists but cannot be read,
+        ``disable_method`` fails instead of skipping that file and
+        editing only the others.
+    """
+    runner = _build_default_runner()
+    runner.results[("cat", "/etc/pam.d/sudo")] = _fail(
+        stderr="cat: /etc/pam.d/sudo: Permission denied",
+    )
+    manager = _build_manager(runner=runner)
+
+    result = manager.disable_method(name="pam_opendirectory.so")
+
+    testbase.assert_equal(result.status, MacosAuthActionStatus.FAILED)
+    testbase.assert_equal(result.command, ["cat", "/etc/pam.d/sudo"])
+    testbase.assert_equal(result.subsystem, "sudo")
+    testbase.assert_true("Permission denied" in result.stderr)
+    write_calls = [
+        call for call in runner.calls if call["args"][0] == "tee"
+    ]
+    testbase.assert_equal(write_calls, [])
+    return
+
+
+def test_disable_method_still_skips_a_missing_pam_file():
+    """
+        MYT-191: a PAM file that does not exist is still skipped, and
+        the other files are edited as before.
+    """
+    runner = _build_default_runner()
+    runner.results[("cat", "/etc/pam.d/sudo")] = _fail(
+        stderr="cat: /etc/pam.d/sudo: No such file or directory",
+    )
+    manager = _build_manager(runner=runner)
+
+    result = manager.disable_method(name="pam_unix.so")
+
+    testbase.assert_equal(result.status, MacosAuthActionStatus.SUCCESS)
+    write_calls = [
+        call for call in runner.calls if call["args"][0] == "tee"
+    ]
+    testbase.assert_equal(len(write_calls), 1)
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-191 (D38): the read that feeds a write uses the write's elevation
+# ----------------------------------------------------------------------
+
+def test_write_verbs_read_pam_files_with_the_write_elevation():
+    """
+        MYT-191: the ``cat`` of a PAM file inside disable_method /
+        set_auth_config runs with ``config.elevated``.
+    """
+    for elevated in [True, False]:
+        runner = _build_default_runner()
+        manager = _build_manager(runner=runner, elevated=elevated)
+        manager.disable_method(name="pam_opendirectory.so")
+        manager.set_auth_config(
+            subsystem=MACOS_AUTH_LOGIN,
+            config=MacosAuthConfig(subsystem="login", entries=[]),
+        )
+
+        cat_calls = [c for c in runner.calls if c["args"][0] == "cat"]
+        testbase.assert_true(len(cat_calls) >= 2)
+        for call in cat_calls:
+            testbase.assert_equal(call["elevated"], elevated)
     return

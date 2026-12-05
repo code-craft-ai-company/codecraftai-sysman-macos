@@ -99,10 +99,9 @@
     Elevation policy:
         Write verbs (``add_export``, ``remove_export``,
         ``reload_exports``, ``set_export_options``) honour
-        ``config.elevated``.  Reads (``list_exports``,
-        ``get_export_status``) never elevate.  The ``cat`` /
-        ``showmount`` probes used inside write paths to drive
-        idempotency decisions also do not elevate.
+        ``config.elevated``, and so does the ``cat`` of the exports
+        file inside them (D38).  Read verbs (``list_exports``,
+        ``get_export_status``) never elevate.
 """
 
 import os
@@ -115,6 +114,11 @@ from ccai.sysman.common.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+)
+
+from ccai.sysman.macos.writesafety import (
+    READ_FAILED_MESSAGE,
+    read_failure_means_missing,
 )
 
 
@@ -423,7 +427,15 @@ class MacosNfsServerManager(BaseFeatureManager):
         target_path = self._typed_config().exports_file
         write_command = [_TEE, target_path]
 
-        existing = self._read_file(path=target_path)
+        existing, read_failure = self._read_for_write(path=target_path)
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                run_result=read_failure,
+                path=spec.path,
+                file_path=target_path,
+            )
+            return failed
+
         existing_content = "" if existing is None else existing
 
         new_content = _upsert_export(
@@ -488,7 +500,15 @@ class MacosNfsServerManager(BaseFeatureManager):
         target_path = self._typed_config().exports_file
         write_command = [_TEE, target_path]
 
-        existing = self._read_file(path=target_path)
+        existing, read_failure = self._read_for_write(path=target_path)
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                run_result=read_failure,
+                path=path,
+                file_path=target_path,
+            )
+            return failed
+
         if existing is None:
             skipped = self._build_result(
                 status=MacosNfsActionStatus.SKIPPED,
@@ -592,7 +612,15 @@ class MacosNfsServerManager(BaseFeatureManager):
         target_path = self._typed_config().exports_file
         write_command = [_TEE, target_path]
 
-        existing = self._read_file(path=target_path)
+        existing, read_failure = self._read_for_write(path=target_path)
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                run_result=read_failure,
+                path=path,
+                file_path=target_path,
+            )
+            return failed
+
         if existing is None:
             skipped = self._build_result(
                 status=MacosNfsActionStatus.SKIPPED,
@@ -684,6 +712,70 @@ class MacosNfsServerManager(BaseFeatureManager):
             rtnval: Optional[str] = None
             return rtnval
         rtnval = run_result.stdout
+        return rtnval
+
+    def _read_for_write(self, *, path: str) -> tuple:
+        """
+            Read the file a write verb is about to rewrite.
+
+            Unlike :meth:`_read_file` this tells a missing file apart
+            from a read that failed for another reason (permission
+            denied, transport failure): only the former may be treated
+            as an empty starting point, because the verb writes the
+            whole file back.
+
+            The read feeds the write, so it runs with the write's
+            elevation (D38); read verbs never elevate.
+
+            :param path: The absolute path to read.
+
+            :returns: ``(content, failure)``.  ``content`` is the file
+                      text, or ``None`` when the file is missing.
+                      ``failure`` is the failed ``RunResult`` when the
+                      current content could not be determined, else
+                      ``None``.
+        """
+        command = [_CAT, path]
+        run_result = self._runner.run(
+            list(command), elevated=self._config.elevated,
+        )
+        if run_result.exit_code == 0:
+            rtnval = (run_result.stdout, None)
+            return rtnval
+        if read_failure_means_missing(run_result=run_result):
+            rtnval = (None, None)
+            return rtnval
+        rtnval = (None, run_result)
+        return rtnval
+
+    def _build_read_failure(
+        self,
+        *,
+        run_result,
+        path: Optional[str],
+        file_path: str,
+    ) -> MacosNfsActionResult:
+        """
+            Build the ``FAILED`` result for a write verb whose read of
+            the exports file failed.  Nothing is written.
+
+            :param run_result: The failed read's ``RunResult``.
+            :param path: The export path the verb targeted.
+            :param file_path: The file that could not be read.
+
+            :returns: The :class:`MacosNfsActionResult`.
+        """
+        rtnval = MacosNfsActionResult(
+            status=MacosNfsActionStatus.FAILED,
+            detail=path,
+            exit_code=run_result.exit_code,
+            stdout=run_result.stdout,
+            stderr=run_result.stderr,
+            command=[_CAT, file_path],
+            path=path,
+            share_name=None,
+            message=READ_FAILED_MESSAGE,
+        )
         return rtnval
 
     def _invoke_showmount_e(self) -> dict:

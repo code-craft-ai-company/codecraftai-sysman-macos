@@ -29,7 +29,9 @@
         writes never elevate (matching the Ubuntu sibling's
         same-user-detection limitation; the design calls for
         suppression based on a real "current user" probe and that is
-        not yet wired into this package).  Reads never elevate.
+        not yet wired into this package).  The ``cat`` of a zshenv
+        file inside a write verb uses that write's elevation (D38).
+        Read verbs never elevate.
 """
 
 import os
@@ -46,6 +48,11 @@ from ccai.sysman.common.featurebase import (
     FeatureConfig,
 )
 
+from ccai.sysman.macos.writesafety import (
+    READ_FAILED_MESSAGE,
+    read_failure_means_missing,
+)
+
 
 _LAUNCHCTL = "launchctl"
 
@@ -58,6 +65,19 @@ _BLOCK_END = "# --- ccai system env end ---"
 _EXPORT_ENV_PATTERN = re.compile(
     r"^export\s+([A-Za-z_][A-Za-z0-9_]*)=(.*)$"
 )
+
+# A variable name that is safe to render into ``export NAME=...``.  Anything
+# else (spaces, ``;``, newlines ...) would inject further shell statements
+# into the zshenv file.
+_VALID_ENV_NAME_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+# Characters that keep a special meaning inside a double-quoted zsh / sh
+# string and therefore must be backslash-escaped when a value is rendered.
+_DOUBLE_QUOTE_SPECIALS = ("\\", '"', "$", "`")
+
+# Characters that cannot be part of a persisted value: the sentinel block
+# is line oriented, so a line break in a value would start a new statement.
+_FORBIDDEN_VALUE_CHARACTERS = ("\n", "\r", "\x00")
 
 
 MacosEnvActionStatus = ActionStatus
@@ -185,10 +205,37 @@ class MacosEnvironmentConfigurationManager(BaseFeatureManager):
             :returns: The :class:`MacosEnvActionResult`.
         """
         path = self._typed_config().system_zshenv
+
+        invalid_reason = _validate_env_assignment(name=name, value=value)
+        if invalid_reason is not None:
+            invalid = self._build_result(
+                status=MacosEnvActionStatus.FAILED,
+                name=name,
+                value=None,
+                scope=MacosEnvScope.SYSTEM,
+                user=None,
+                path=path,
+                command=[],
+                message=invalid_reason,
+                stderr=invalid_reason,
+            )
+            return invalid
+
         runtime_command = [_LAUNCHCTL, "setenv", name, value]
 
         runtime_value = self._read_launchctl_getenv(name=name, asuser_uid=None)
-        existing = self._read_file(path=path)
+        existing, read_failure = self._read_for_write(path=path)
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                run_result=read_failure,
+                name=name,
+                value=value,
+                scope=MacosEnvScope.SYSTEM,
+                user=None,
+                path=path,
+            )
+            return failed
+
         existing_content = "" if existing is None else existing
         desired_content = _set_block_export(
             content=existing_content, name=name, value=value,
@@ -305,7 +352,18 @@ class MacosEnvironmentConfigurationManager(BaseFeatureManager):
         runtime_command = [_LAUNCHCTL, "unsetenv", name]
 
         runtime_value = self._read_launchctl_getenv(name=name, asuser_uid=None)
-        existing = self._read_file(path=path)
+        existing, read_failure = self._read_for_write(path=path)
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                run_result=read_failure,
+                name=name,
+                value=None,
+                scope=MacosEnvScope.SYSTEM,
+                user=None,
+                path=path,
+            )
+            return failed
+
         existing_content = "" if existing is None else existing
         new_content = _remove_block_export(
             content=existing_content, name=name,
@@ -528,6 +586,21 @@ class MacosEnvironmentConfigurationManager(BaseFeatureManager):
 
             :returns: The :class:`MacosEnvActionResult`.
         """
+        invalid_reason = _validate_env_assignment(name=name, value=value)
+        if invalid_reason is not None:
+            invalid = self._build_result(
+                status=MacosEnvActionStatus.FAILED,
+                name=name,
+                value=None,
+                scope=MacosEnvScope.USER,
+                user=user,
+                path=None,
+                command=[],
+                message=invalid_reason,
+                stderr=invalid_reason,
+            )
+            return invalid
+
         try:
             uid, home_dir = self._resolve_user(user=user)
         except MacosEnvQueryError as exc:
@@ -553,7 +626,20 @@ class MacosEnvironmentConfigurationManager(BaseFeatureManager):
         runtime_value = self._read_launchctl_getenv(
             name=name, asuser_uid=uid,
         )
-        existing = self._read_file(path=path)
+        existing, read_failure = self._read_for_write(
+            path=path, elevated=False,
+        )
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                run_result=read_failure,
+                name=name,
+                value=value,
+                scope=MacosEnvScope.USER,
+                user=user,
+                path=path,
+            )
+            return failed
+
         existing_content = "" if existing is None else existing
         desired_content = _set_block_export(
             content=existing_content, name=name, value=value,
@@ -693,7 +779,20 @@ class MacosEnvironmentConfigurationManager(BaseFeatureManager):
         runtime_value = self._read_launchctl_getenv(
             name=name, asuser_uid=uid,
         )
-        existing = self._read_file(path=path)
+        existing, read_failure = self._read_for_write(
+            path=path, elevated=False,
+        )
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                run_result=read_failure,
+                name=name,
+                value=None,
+                scope=MacosEnvScope.USER,
+                user=user,
+                path=path,
+            )
+            return failed
+
         existing_content = "" if existing is None else existing
         new_content = _remove_block_export(
             content=existing_content, name=name,
@@ -964,6 +1063,89 @@ class MacosEnvironmentConfigurationManager(BaseFeatureManager):
         rtnval = run_result.stdout
         return rtnval
 
+    def _read_for_write(
+        self,
+        *,
+        path: str,
+        elevated: Optional[bool] = None,
+    ) -> tuple:
+        """
+            Read the file a write verb is about to rewrite.
+
+            Unlike :meth:`_read_file` this tells a missing file apart
+            from a read that failed for another reason (permission
+            denied, transport failure): only the former may be treated
+            as an empty starting point, because the verb writes the
+            whole file back.
+
+            The read feeds the write, so it runs with the write's
+            elevation (D38); read verbs never elevate.
+
+            :param path: The absolute path to read.
+            :param elevated: The elevation of the write the read feeds;
+                             ``None`` means ``config.elevated`` (the
+                             system-scope writes).  User-scope writes,
+                             which never elevate, pass ``False``.
+
+            :returns: ``(content, failure)``.  ``content`` is the file
+                      text, or ``None`` when the file is missing.
+                      ``failure`` is the failed ``RunResult`` when the
+                      current content could not be determined, else
+                      ``None``.
+        """
+        if elevated is None:
+            elevated = bool(self._config.elevated)
+        command = ["cat", path]
+        run_result = self._runner.run(list(command), elevated=elevated)
+        if run_result.exit_code == 0:
+            rtnval = (run_result.stdout, None)
+            return rtnval
+        if read_failure_means_missing(run_result=run_result):
+            rtnval = (None, None)
+            return rtnval
+        rtnval = (None, run_result)
+        return rtnval
+
+    def _build_read_failure(
+        self,
+        *,
+        run_result,
+        name: str,
+        value: Optional[str],
+        scope: MacosEnvScope,
+        user: Optional[str],
+        path: str,
+    ) -> MacosEnvActionResult:
+        """
+            Build the ``FAILED`` result for a write verb whose read of
+            the zshenv file failed.  Nothing is written and the runtime
+            (``launchctl``) state is left untouched.
+
+            :param run_result: The failed read's ``RunResult``.
+            :param name: The variable name targeted.
+            :param value: The would-be value, or ``None`` for unset.
+            :param scope: The scope targeted.
+            :param user: The username for USER scope.
+            :param path: The file that could not be read.
+
+            :returns: The :class:`MacosEnvActionResult`.
+        """
+        rtnval = MacosEnvActionResult(
+            status=MacosEnvActionStatus.FAILED,
+            detail=name,
+            exit_code=run_result.exit_code,
+            stdout=run_result.stdout,
+            stderr=run_result.stderr,
+            command=["cat", path],
+            name=name,
+            value=value,
+            scope=scope,
+            user=user,
+            path=path,
+            message=READ_FAILED_MESSAGE,
+        )
+        return rtnval
+
     def _write_file(
         self,
         *,
@@ -1127,10 +1309,45 @@ def _parse_block_exports(*, text: str) -> dict[str, str]:
     return rtnval
 
 
+def _validate_env_assignment(*, name: str, value: str) -> Optional[str]:
+    """
+        Check that ``name`` and ``value`` can be persisted as a single
+        ``export NAME="value"`` line without changing the meaning of the
+        zshenv file.
+
+        :param name: The variable name.
+        :param value: The variable value.
+
+        :returns: ``None`` when the pair is acceptable, otherwise a
+                  stable reason token (``"invalid_env_name"`` or
+                  ``"invalid_env_value"``).
+    """
+    if (
+        not isinstance(name, str)
+        or _VALID_ENV_NAME_PATTERN.fullmatch(name) is None
+    ):
+        rtnval: Optional[str] = "invalid_env_name"
+        return rtnval
+
+    if not isinstance(value, str):
+        rtnval = "invalid_env_value"
+        return rtnval
+
+    for forbidden in _FORBIDDEN_VALUE_CHARACTERS:
+        if forbidden in value:
+            rtnval = "invalid_env_value"
+            return rtnval
+
+    rtnval = None
+    return rtnval
+
+
 def _strip_quotes(*, value: str) -> str:
     """
         Strip a single pair of surrounding double quotes from
-        ``value``.
+        ``value`` and undo the backslash escapes written by
+        :func:`_escape_value` (backslash, double quote, dollar sign
+        and backtick).
 
         :param value: Raw value text.
 
@@ -1138,8 +1355,23 @@ def _strip_quotes(*, value: str) -> str:
     """
     if len(value) >= 2 and value.startswith('"') and value.endswith('"'):
         inner = value[1:-1]
-        unescaped = inner.replace('\\"', '"').replace("\\\\", "\\")
+        pieces: list[str] = []
+        idx = 0
+        while idx < len(inner):
+            char = inner[idx]
+            if (
+                char == "\\"
+                and idx + 1 < len(inner)
+                and inner[idx + 1] in _DOUBLE_QUOTE_SPECIALS
+            ):
+                pieces.append(inner[idx + 1])
+                idx = idx + 2
+                continue
+            pieces.append(char)
+            idx = idx + 1
+        unescaped = "".join(pieces)
         return unescaped
+
     return value
 
 
@@ -1147,11 +1379,22 @@ def _escape_value(*, value: str) -> str:
     """
         Escape a value for double-quoted shell rendering.
 
+        Inside double quotes zsh (and every POSIX shell) still performs
+        parameter expansion and command substitution, so besides the
+        backslash and the double quote the ``$`` and the backtick are
+        escaped too.  The rendered value is then taken literally by the
+        shell, exactly like the value handed to ``launchctl setenv``.
+
         :param value: The raw value.
 
         :returns: The escaped value (no surrounding quotes).
     """
-    rtnval = value.replace("\\", "\\\\").replace('"', '\\"')
+    pieces: list[str] = []
+    for char in value:
+        if char in _DOUBLE_QUOTE_SPECIALS:
+            pieces.append("\\")
+        pieces.append(char)
+    rtnval = "".join(pieces)
     return rtnval
 
 

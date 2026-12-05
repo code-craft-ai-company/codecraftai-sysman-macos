@@ -24,12 +24,13 @@
           ``log show --predicate 'subsystem == "<name>"' --last <duration>
           --style ndjson`` and parses one JSON object per stdout line
           into a :class:`MacosLogEntry`.
-        * ``tail_log`` is implemented as a generator that consumes the
-          stdout of ``log stream --predicate 'subsystem == "<name>"'
-          --style ndjson`` line-by-line.  Tests bound the iterator by
-          seeding a finite ``stdout`` payload; in production the
-          ``log stream`` process yields entries until the runner is
-          closed.
+        * ``tail_log`` is implemented as a generator.  With
+          ``follow=True`` it consumes the stdout of ``log stream
+          --predicate 'subsystem == "<name>"' --style ndjson``; the
+          stream never ends by itself, so the runner call is bounded
+          by :attr:`MacosLogManagerConfig.tail_timeout`.  With
+          ``follow=False`` it runs ``log show ... --last <window>``
+          and yields the backlog once.
         * ``rotate_log`` invokes
           ``newsyslog -F -f /etc/newsyslog.d/<name>.conf`` when a
           per-name drop-in exists, or falls back to ``newsyslog -F``
@@ -84,6 +85,12 @@ _DEFAULT_NEWSYSLOG_D = "/etc/newsyslog.d"
 # "recent entries" semantics without reading the full unified store.
 _DEFAULT_LOG_WINDOW = "1h"
 
+# ``log stream`` never exits on its own.  The runner contract is
+# blocking (output is handed back when the command ends), so a
+# following tail is bounded by this many seconds unless the caller
+# configures another limit.
+_DEFAULT_TAIL_TIMEOUT = 30.0
+
 # Source kinds reported on :class:`MacosLogInfo`.
 _SOURCE_UNIFIED = "unified"
 _SOURCE_NEWSYSLOG = "newsyslog"
@@ -103,9 +110,19 @@ class MacosLogManagerConfig(FeatureConfig):
         :param default_window: ``log show --last`` duration token used
                                when the caller omits ``since``.
                                Defaults to ``"1h"``.
+        :param tail_timeout: Upper bound, in seconds, for one
+                             ``tail_log(follow=True)`` call.  ``log
+                             stream`` never ends by itself, so the
+                             runner is asked to stop it after this
+                             long and the entries captured so far are
+                             yielded.  ``None`` removes the bound and
+                             is only meaningful with a runner that
+                             ends the stream some other way.
+                             Defaults to 30 seconds.
     """
     newsyslog_d: str = _DEFAULT_NEWSYSLOG_D
     default_window: str = _DEFAULT_LOG_WINDOW
+    tail_timeout: Optional[float] = _DEFAULT_TAIL_TIMEOUT
 
 
 @dataclass
@@ -360,44 +377,60 @@ class MacosLogManager(BaseFeatureManager):
         follow: bool = True,
     ) -> Iterator[MacosLogEntry]:
         """
-            Stream unified-log entries for a subsystem.
+            Yield unified-log entries for a subsystem.
 
-            Runs ``log stream --predicate 'subsystem == "<name>"'
-            --style ndjson`` and yields one :class:`MacosLogEntry`
-            per JSON line emitted by the runner.  Tests bound the
-            iterator by seeding a finite ``stdout`` payload; in
-            production the ``log stream`` process yields entries
-            until the runner is closed.
+            With ``follow=True`` the verb runs ``log stream
+            --predicate 'subsystem == "<name>"' --style ndjson``.
+            ``log stream`` never exits on its own and the runner
+            contract is blocking, so the call is bounded by
+            :attr:`MacosLogManagerConfig.tail_timeout`: the runner
+            stops the stream after that many seconds and one
+            :class:`MacosLogEntry` is yielded per JSON line captured
+            until then.
 
-            ``follow`` is accepted for cross-OS API parity.  ``log
-            stream`` always streams.  When ``follow=False`` the
-            backlog is yielded without follow semantics; this matches
-            the systemd-style contract surface.
+            With ``follow=False`` the verb runs the non-streaming
+            ``log show --predicate 'subsystem == "<name>"' --last
+            <window> --style ndjson`` (the window is
+            :attr:`MacosLogManagerConfig.default_window`), yields the
+            backlog once and terminates.
 
             :param name: The unified-log subsystem identifier.
-            :param follow: When True, the runner is expected to keep
-                           the ``log stream`` process attached.  When
-                           False, the same command is dispatched but
-                           the iterator terminates when stdout is
-                           drained.
+            :param follow: When True, follow new entries for at most
+                           ``tail_timeout`` seconds.  When False,
+                           yield the recent backlog and terminate.
 
             :returns: A generator of :class:`MacosLogEntry`.  Never
                       elevates.
         """
         predicate = self._build_subsystem_predicate(name=name)
-        command: list[str] = [_LOG, "stream", "--predicate", predicate]
-        command.append("--style")
-        command.append("ndjson")
+        cfg = self._typed_config()
 
-        # ``follow`` does not change the argv on macOS — ``log stream``
-        # always streams.  We accept the parameter to honour the
-        # cross-OS signature; production callers can interrupt the
-        # runner to terminate the stream when ``follow=True``.
-        _ = follow
+        if follow:
+            command: list[str] = [_LOG, "stream", "--predicate", predicate]
+            command.append("--style")
+            command.append("ndjson")
 
-        run_result = self._runner.run(list(command), elevated=False)
+            # A timed-out run still carries the output captured before
+            # the runner stopped the stream.
+            run_result = self._runner.run(
+                list(command),
+                elevated=False,
+                timeout=cfg.tail_timeout,
+            )
+        else:
+            command = [_LOG, "show", "--predicate", predicate]
+            command.append("--last")
+            command.append(cfg.default_window)
+            command.append("--style")
+            command.append("ndjson")
 
-        for raw_line in run_result.stdout.splitlines():
+            run_result = self._runner.run(list(command), elevated=False)
+
+        captured = run_result.stdout
+        if captured is None:
+            captured = ""
+
+        for raw_line in captured.splitlines():
             stripped = raw_line.strip()
             if len(stripped) == 0:
                 continue

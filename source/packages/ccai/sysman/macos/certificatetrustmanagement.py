@@ -17,15 +17,15 @@
     |                             | trustRoot -k <keychain> <path>``  |
     +-----------------------------+-----------------------------------+
     | ``remove_trusted_cert``     | ``security delete-certificate -Z  |
-    |                             | <fingerprint> <keychain>``        |
+    |                             | <sha256> <keychain>``             |
     +-----------------------------+-----------------------------------+
     | ``list_trusted_certs``      | ``security find-certificate -a    |
     |                             | -p <keychain>`` then split the    |
     |                             | multi-PEM stream                  |
     +-----------------------------+-----------------------------------+
-    | ``get_cert_details``        | ``security find-certificate -Z    |
-    |                             | <fingerprint> -p <keychain>`` +   |
-    |                             | ``openssl x509 -text``            |
+    | ``get_cert_details``        | ``security find-certificate -a -p |
+    |                             | <keychain>``, SHA-256 matched in  |
+    |                             | Python, + ``openssl x509 -text``  |
     +-----------------------------+-----------------------------------+
     | ``update_trust_store``      | no-op SUCCESS (the macOS keychain |
     |                             | reflects changes immediately)     |
@@ -56,17 +56,24 @@
         elevation; it does NOT prompt or stash credentials.
 
     Fingerprint format:
-        Apple's ``security find-certificate -Z`` emits SHA-1 by
-        default; we explicitly request SHA-256 via PEM extraction +
-        pure-Python hashing for cross-OS consistency.  The native
-        macOS convention is uppercase hex with no colons (e.g.
+        security(1) documents ``find-certificate -Z`` as an output
+        flag ("print SHA-256 (and SHA-1) hash of the certificate")
+        that takes no value, so a certificate cannot be selected by
+        hash with ``find-certificate``.  Presence probes and
+        :meth:`get_cert_details` therefore list the keychain with
+        ``security find-certificate -a -p <keychain>`` and match the
+        SHA-256 of each PEM in Python (MYT-190).  The native macOS
+        convention is uppercase hex with no colons (e.g.
         ``"AB12CD..."``); fingerprints are normalised to that form
-        before being passed to ``security delete-certificate -Z``.
+        before being passed to ``security delete-certificate -Z``,
+        which security(1) documents as taking a SHA-256 (or SHA-1)
+        hash.
 
     Elevation policy:
         Writes against ``"system-ca"`` honour ``config.elevated``.
         Writes against ``"user-ca"`` do not elevate (current-user
-        keychain).  Reads do not elevate.
+        keychain).  The presence probe inside a write verb uses the
+        write's elevation (D38); read verbs do not elevate.
 """
 
 import base64
@@ -102,6 +109,11 @@ _PEM_END = "-----END CERTIFICATE-----"
 
 
 MacosCertTrustActionStatus = ActionStatus
+
+
+# security(1) reports an empty search result (errSecItemNotFound) with
+# this text on stderr.
+_ITEM_NOT_FOUND_MARKER = "could not be found"
 
 
 # ----------------------------------------------------------------------
@@ -230,6 +242,34 @@ class MacosCertificateTrustManager(BaseFeatureManager):
     status_class = MacosCertTrustActionStatus
     feature_name = "certificate-trust-management"
 
+    def __init__(
+        self,
+        runner,
+        config: Optional[MacosCertTrustManagerConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every dispatch.
+            :param config: Manager configuration.  Defaults to a fresh
+                           :class:`MacosCertTrustManagerConfig`.
+                           A plain :class:`FeatureConfig` is accepted
+                           as well: its ``dry_run`` and ``elevated``
+                           flags are carried over to a typed config
+                           holding the feature defaults.
+        """
+        if config is None:
+            config = MacosCertTrustManagerConfig()
+        elif (
+            isinstance(config, FeatureConfig)
+            and not isinstance(config, MacosCertTrustManagerConfig)
+        ):
+            config = MacosCertTrustManagerConfig(
+                dry_run=config.dry_run,
+                elevated=config.elevated,
+            )
+
+        super().__init__(runner=runner, config=config)
+        return
+
     # ------------------------------------------------------------------
     # Write verbs
     # ------------------------------------------------------------------
@@ -310,7 +350,9 @@ class MacosCertificateTrustManager(BaseFeatureManager):
         # Idempotency: if the keychain already trusts a cert with the
         # same fingerprint, skip.
         existing = self._find_keychain_fingerprint(
-            keychain=keychain, fingerprint=fingerprint,
+            keychain=keychain,
+            fingerprint=fingerprint,
+            elevated=self._elevation_for_store(store=store),
         )
         if existing is True:
             skipped = self._build_result(
@@ -393,7 +435,9 @@ class MacosCertificateTrustManager(BaseFeatureManager):
 
         normalized = _normalize_fingerprint(value=fingerprint)
         existing = self._find_keychain_fingerprint(
-            keychain=keychain, fingerprint=normalized,
+            keychain=keychain,
+            fingerprint=normalized,
+            elevated=self._elevation_for_store(store=store),
         )
         if existing is False:
             skipped = self._build_result(
@@ -553,26 +597,21 @@ class MacosCertificateTrustManager(BaseFeatureManager):
         """
         normalized = _normalize_fingerprint(value=fingerprint)
         store_map = self._effective_store_map()
-        executable = self._typed_config().security_executable
         for store_name, keychain in store_map.items():
             if keychain is None:
                 continue
-            command = [
-                executable, "find-certificate",
-                "-Z", normalized,
-                "-p", keychain,
-            ]
-            run_result = self._runner.run(
-                list(command), elevated=False,
+            run_result = self._list_keychain_pems(
+                keychain=keychain, elevated=False,
             )
             if run_result.exit_code != 0:
                 continue
-            pem_blocks = _parse_pem_blocks(content=run_result.stdout)
-            if len(pem_blocks) == 0:
+            matching_pem = _find_pem_by_fingerprint(
+                content=run_result.stdout, fingerprint=normalized,
+            )
+            if matching_pem is None:
                 continue
-            first_pem = pem_blocks[0]
             info = self._cert_info_from_pem(
-                pem=first_pem,
+                pem=matching_pem,
                 fingerprint=normalized,
                 store=store_name,
             )
@@ -660,28 +699,68 @@ class MacosCertificateTrustManager(BaseFeatureManager):
         rtnval = run_result.stdout
         return rtnval
 
+    def _list_keychain_pems(
+        self,
+        *,
+        keychain: str,
+        elevated: bool,
+    ):
+        """
+            List every certificate of a keychain as PEM with
+            ``security find-certificate -a -p <keychain>``.
+
+            :param keychain: The keychain path.
+            :param elevated: ``False`` for a read verb; the write's
+                             elevation when the listing feeds a write.
+
+            :returns: The ``RunResult`` of the listing.
+        """
+        executable = self._typed_config().security_executable
+        command = [executable, "find-certificate", "-a", "-p", keychain]
+        rtnval = self._runner.run(list(command), elevated=elevated)
+        return rtnval
+
     def _find_keychain_fingerprint(
         self,
         *,
         keychain: str,
         fingerprint: str,
-    ) -> bool:
+        elevated: bool,
+    ) -> Optional[bool]:
         """
             Probe a keychain for the presence of a certificate with the
-            supplied fingerprint.  Uses ``security find-certificate
-            -Z <fp> <keychain>``.
+            supplied SHA-256 fingerprint (MYT-190).
+
+            ``find-certificate -Z`` cannot select by hash (security(1):
+            ``-Z`` only prints the hashes), so the keychain is listed
+            with ``find-certificate -a -p`` and each PEM's SHA-256 is
+            compared in Python.
 
             :param keychain: The keychain path.
             :param fingerprint: The fingerprint (no-colon uppercase).
+            :param elevated: The elevation of the write verb the probe
+                             feeds (D38).
 
-            :returns: ``True`` when present, ``False`` when absent.
+            :returns: ``True`` when present, ``False`` when absent
+                      (including an empty keychain, which ``security``
+                      reports as "could not be found"), ``None`` when
+                      the listing failed for another reason.
         """
-        executable = self._typed_config().security_executable
-        command = [
-            executable, "find-certificate", "-Z", fingerprint, keychain,
-        ]
-        run_result = self._runner.run(list(command), elevated=False)
-        rtnval = run_result.exit_code == 0
+        run_result = self._list_keychain_pems(
+            keychain=keychain, elevated=elevated,
+        )
+        if run_result.exit_code != 0:
+            stderr_text = (run_result.stderr or "").lower()
+            if _ITEM_NOT_FOUND_MARKER in stderr_text:
+                rtnval: Optional[bool] = False
+                return rtnval
+            rtnval = None
+            return rtnval
+
+        matching_pem = _find_pem_by_fingerprint(
+            content=run_result.stdout, fingerprint=fingerprint,
+        )
+        rtnval = matching_pem is not None
         return rtnval
 
     def _cert_info_from_pem(
@@ -860,6 +939,32 @@ def _compute_fingerprint(
         return rtnval
 
     rtnval = hex_text
+    return rtnval
+
+
+def _find_pem_by_fingerprint(
+    *,
+    content: str,
+    fingerprint: str,
+) -> Optional[str]:
+    """
+        Find the PEM block of a multi-PEM listing whose SHA-256
+        fingerprint equals ``fingerprint``.
+
+        :param content: Output of ``security find-certificate -a -p``.
+        :param fingerprint: The normalised (uppercase, no-colon)
+                            SHA-256 fingerprint.
+
+        :returns: The matching PEM envelope, or ``None``.
+    """
+    for pem in _parse_pem_blocks(content=content or ""):
+        candidate = _compute_fingerprint(
+            pem=pem, colonized=False, uppercase=True,
+        )
+        if candidate is not None and candidate == fingerprint:
+            rtnval: Optional[str] = pem
+            return rtnval
+    rtnval = None
     return rtnval
 
 

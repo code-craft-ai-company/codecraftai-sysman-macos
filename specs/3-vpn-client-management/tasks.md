@@ -102,8 +102,9 @@
 
 - [x] 45. Cross-OS contract conformance check.
 
-- [x] 46. Confirm the `pkg_cache_dir` is created on demand (via `mkdir -p`
-  through the runner) before `curl -o` is invoked.
+- [x] 46. Confirm the private staging directory is created per install
+  (`mktemp -d` under `pkg_cache_dir`, MYT-024) before `curl -o` is invoked,
+  and removed afterwards.
 
 - [x] 47. macOS notarisation / Gatekeeper note — confirm both Tailscale and
   Twingate `.pkg` files install cleanly under a default Gatekeeper policy;

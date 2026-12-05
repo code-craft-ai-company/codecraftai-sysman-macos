@@ -982,11 +982,38 @@ def _parse_sharing_list_output(*, text: str) -> list:
     return rtnval
 
 
+# Keys of the ``smb: { ... }`` sub-block of ``sharing -l`` mapped to
+# the flat field names the share parser reads.
+_SMB_SUBBLOCK_KEYS = {
+    "shared": "smb_shared",
+    "guest access": "smb_guestaccess",
+    "inherit perms": "smb_inherit_perms",
+}
+
+
+def _next_brace_depth(*, depth: int, line: str) -> int:
+    """
+        Return the brace nesting depth after ``line``.
+
+        :param depth: The depth before the line.
+        :param line: One line of ``sharing -l`` output.
+
+        :returns: The depth after the line, never below zero.
+    """
+    rtnval = depth + line.count("{") - line.count("}")
+    if rtnval < 0:
+        rtnval = 0
+    return rtnval
+
+
 def _split_sharing_blocks(*, text: str) -> list:
     """
         Split the ``sharing -l`` output into per-share blocks.
 
-        Each block starts at a ``name:`` line.
+        Each block starts at a top-level ``name:`` line.  The
+        ``afp: { ... }`` / ``smb: { ... }`` sub-blocks of a share carry
+        a ``name:`` line of their own; a ``name:`` inside braces does
+        not start a new share.
 
         :param text: The raw stdout.
 
@@ -994,11 +1021,17 @@ def _split_sharing_blocks(*, text: str) -> list:
     """
     rtnval: list = []
     current: list = []
+    depth = 0
     for raw in text.splitlines():
         stripped = raw.strip()
-        if stripped.lower().startswith("name:") and len(current) > 0:
+        if (
+            depth == 0
+            and stripped.lower().startswith("name:")
+            and len(current) > 0
+        ):
             rtnval.append(current)
             current = []
+        depth = _next_brace_depth(depth=depth, line=stripped)
         if len(stripped) == 0 and len(current) == 0:
             continue
         current.append(raw)
@@ -1022,14 +1055,33 @@ def _parse_sharing_block(
                   has no name or is not SMB-exposed.
     """
     fields: dict = {}
+    depth = 0
+    section = ""
     for raw in block:
         stripped = raw.strip()
+        line_depth = depth
+        depth = _next_brace_depth(depth=depth, line=stripped)
+
         colon_index = stripped.find(":")
         if colon_index == -1:
             continue
         key = stripped[:colon_index].strip().lower()
         value = stripped[colon_index + 1:].strip()
-        fields[key] = value
+
+        if line_depth == 0:
+            fields[key] = value
+            if depth > 0:
+                # ``smb: {`` opens the sub-block named by the key.
+                section = key
+            continue
+
+        # Inside a sub-block: only the SMB attributes are of interest,
+        # and the sub-block's own ``name:`` must not replace the
+        # share's name.
+        if section == "smb":
+            nested_key = _SMB_SUBBLOCK_KEYS.get(key, None)
+            if nested_key is not None:
+                fields[nested_key] = value
 
     name = fields.get("name")
     if name is None or len(name) == 0:

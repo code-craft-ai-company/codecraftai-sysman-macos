@@ -622,8 +622,9 @@ def test_writes_elevate():
 
 def test_reads_never_elevate():
     """
-        Reads (``cat``, ``test -e``, ``named-checkconf -p``,
-        ``rndc zonestatus``) never elevate.
+        Read verbs (and their ``cat``, ``test -e``,
+        ``named-checkconf -p``, ``rndc zonestatus`` calls) never
+        elevate (D38: only reads that feed a write elevate).
     """
     runner = _MockCommandRunner()
     runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
@@ -763,4 +764,279 @@ def test_bump_soa_serial_increments_when_today():
     )
     new_body = _bump_soa_serial(content=body)
     testbase.assert_equal("9999999999" in new_body, False)
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-191: named.conf is never rewritten from a failed read
+# ----------------------------------------------------------------------
+
+
+def test_zone_verbs_fail_when_named_conf_cannot_be_read():
+    """
+        MYT-191: add_zone / remove_zone do not rewrite ``named.conf``
+        when its current content could not be read.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    runner.results[("cat", "/etc/named.conf")] = RunResult(
+        exit_code=1, stdout="",
+        stderr="cat: /etc/named.conf: Permission denied",
+    )
+
+    manager = MacosDnsServerManager(
+        runner=runner, config=MacosDnsManagerConfig(elevated=True),
+    )
+    spec = MacosDnsZoneSpec(name="example.test")
+    added = manager.add_zone(name="example.test", spec=spec)
+    removed = manager.remove_zone(name="example.test")
+
+    for result in [added, removed]:
+        testbase.assert_equal(result.status, MacosDnsActionStatus.FAILED)
+        testbase.assert_equal(result.command, ["cat", "/etc/named.conf"])
+        testbase.assert_true("Permission denied" in result.stderr)
+
+    writes = [
+        call for call in runner.calls
+        if call["args"][0] in ("tee", "rm")
+    ]
+    testbase.assert_equal(writes, [])
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-191 (D38): reads and probes that feed a write use its elevation
+# ----------------------------------------------------------------------
+
+
+def test_write_verb_reads_use_the_write_elevation():
+    """
+        MYT-191: the ``cat`` / ``test -e`` calls inside add_zone,
+        remove_zone, add_record and remove_record run with
+        ``config.elevated``.
+    """
+    for elevated in [True, False]:
+        runner = _MockCommandRunner()
+        runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+        _seed_cat(runner, path="/etc/named.conf", body="")
+        _seed_test_dash_e(
+            runner, path="/var/named/db.example.com", exists=False,
+        )
+        _seed_cat(
+            runner,
+            path="/var/named/db.example.com",
+            body=_render_initial_zone_file(name="example.com"),
+        )
+        manager = MacosDnsServerManager(
+            runner=runner, config=MacosDnsManagerConfig(elevated=elevated),
+        )
+        record = MacosDnsRecordSpec(
+            name="www", record_type="A", value="192.0.2.10",
+        )
+        manager.add_zone(
+            name="example.com", spec=MacosDnsZoneSpec(name="example.com"),
+        )
+        manager.remove_zone(name="example.com")
+        manager.add_record(zone="example.com", record=record)
+        manager.remove_record(zone="example.com", record=record)
+
+        probes = [
+            call for call in runner.calls
+            if call["args"][0] in ("cat", "test")
+        ]
+        testbase.assert_true(len(probes) >= 6)
+        for call in probes:
+            testbase.assert_equal(call["elevated"], elevated)
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-631 (D38): ns1 glue record and rollback of a rejected add_zone
+# ----------------------------------------------------------------------
+
+
+def test_initial_zone_file_has_an_address_record_for_ns1():
+    """
+        MYT-631: the seeded zone carries ``ns1 IN A`` (or ``AAAA``) so
+        BIND's in-zone NS integrity check passes.
+    """
+    body = _render_initial_zone_file(name="example.test")
+    testbase.assert_true(
+        "@       IN      NS      ns1.example.test.\n" in body,
+    )
+    testbase.assert_true(body.endswith("ns1     IN      A       127.0.0.1\n"))
+
+    body = _render_initial_zone_file(
+        name="example.test", name_server_address="192.0.2.53",
+    )
+    testbase.assert_true(body.endswith("ns1     IN      A       192.0.2.53\n"))
+
+    body = _render_initial_zone_file(
+        name="example.test", name_server_address="2001:db8::53",
+    )
+    testbase.assert_true(
+        body.endswith("ns1     IN      AAAA       2001:db8::53\n"),
+    )
+    return
+
+
+def test_add_zone_writes_the_spec_name_server_address():
+    """
+        MYT-631: add_zone renders ``spec.name_server_address`` into the
+        zone file and refuses a value that is not an address.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    _seed_cat(runner, path="/etc/named.conf", body="")
+    _seed_test_dash_e(runner, path="/var/named/db.example.test", exists=False)
+    manager = MacosDnsServerManager(
+        runner=runner, config=MacosDnsManagerConfig(elevated=True),
+    )
+    spec = MacosDnsZoneSpec(
+        name="example.test", name_server_address="192.0.2.53",
+    )
+    result = manager.add_zone(name="example.test", spec=spec)
+    testbase.assert_equal(result.status, MacosDnsActionStatus.SUCCESS)
+    zone_writes = [
+        call for call in runner.calls
+        if call["args"] == ["tee", "/var/named/db.example.test"]
+    ]
+    testbase.assert_true(
+        "ns1     IN      A       192.0.2.53\n" in zone_writes[0]["stdin"],
+    )
+
+    runner = _MockCommandRunner()
+    manager = MacosDnsServerManager(
+        runner=runner, config=MacosDnsManagerConfig(elevated=True),
+    )
+    spec = MacosDnsZoneSpec(
+        name="example.test", name_server_address="1.2.3.4\nevil IN A 6.6.6.6",
+    )
+    result = manager.add_zone(name="example.test", spec=spec)
+    testbase.assert_equal(result.status, MacosDnsActionStatus.FAILED)
+    testbase.assert_equal(
+        result.stderr, "spec.name_server_address must be an IP address",
+    )
+    testbase.assert_equal(runner.calls, [])
+    return
+
+
+def test_add_zone_rolls_back_a_rejected_new_zone():
+    """
+        MYT-631: when named-checkzone rejects the new zone, the
+        rejected files are kept as ``*.rejected``, named.conf gets its
+        previous content back, the created zone file is removed and
+        ``rndc reconfig`` is not run.
+    """
+    previous_conf = "options { directory \"/var/named\"; };\n"
+    zone_path = "/var/named/db.example.test"
+    runner = _MockCommandRunner()
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    _seed_cat(runner, path="/etc/named.conf", body=previous_conf)
+    _seed_test_dash_e(runner, path=zone_path, exists=False)
+    runner.results[("named-checkzone", "example.test", zone_path)] = RunResult(
+        exit_code=1, stdout="", stderr="zone example.test/IN: not loaded",
+    )
+
+    manager = MacosDnsServerManager(
+        runner=runner, config=MacosDnsManagerConfig(elevated=True),
+    )
+    result = manager.add_zone(
+        name="example.test", spec=MacosDnsZoneSpec(name="example.test"),
+    )
+
+    testbase.assert_equal(result.status, MacosDnsActionStatus.FAILED)
+    testbase.assert_true("named-checkzone failed" in result.stderr)
+    after_check = []
+    seen_check = False
+    for call in runner.calls:
+        if call["args"][0] == "named-checkzone":
+            seen_check = True
+            continue
+        if seen_check:
+            after_check.append(call)
+    testbase.assert_equal(
+        [call["args"] for call in after_check],
+        [
+            ["tee", "/etc/named.conf.rejected"],
+            ["tee", zone_path + ".rejected"],
+            ["tee", "/etc/named.conf"],
+            ["rm", "-f", zone_path],
+        ],
+    )
+    for call in after_check:
+        testbase.assert_equal(call["elevated"], True)
+    testbase.assert_true(
+        "codecraftai-zone:example.test" in after_check[0]["stdin"],
+    )
+    testbase.assert_true("SOA" in after_check[1]["stdin"])
+    testbase.assert_equal(after_check[2]["stdin"], previous_conf)
+    reconfig = [c for c in runner.calls if c["args"][0] == "rndc"]
+    testbase.assert_equal(reconfig, [])
+    return
+
+
+def test_add_zone_restores_a_previous_zone_file_when_rejected():
+    """
+        MYT-631: when the zone file existed before add_zone (block
+        missing), a rejected configuration puts its previous content
+        back instead of removing it.
+    """
+    zone_path = "/var/named/db.example.test"
+    previous_zone = "; hand-written\n@ IN SOA a. b. ( 1 2 3 4 5 )\n"
+    runner = _MockCommandRunner()
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    _seed_cat(runner, path="/etc/named.conf", body="")
+    _seed_cat(runner, path=zone_path, body=previous_zone)
+    _seed_test_dash_e(runner, path=zone_path, exists=True)
+    runner.results[("named-checkconf",)] = RunResult(
+        exit_code=1, stdout="", stderr="syntax error",
+    )
+
+    manager = MacosDnsServerManager(
+        runner=runner, config=MacosDnsManagerConfig(elevated=True),
+    )
+    result = manager.add_zone(
+        name="example.test", spec=MacosDnsZoneSpec(name="example.test"),
+    )
+
+    testbase.assert_equal(result.status, MacosDnsActionStatus.FAILED)
+    zone_writes = [
+        call for call in runner.calls if call["args"] == ["tee", zone_path]
+    ]
+    testbase.assert_equal(len(zone_writes), 2)
+    testbase.assert_equal(zone_writes[-1]["stdin"], previous_zone)
+    removals = [call for call in runner.calls if call["args"][0] == "rm"]
+    testbase.assert_equal(removals, [])
+    return
+
+
+def test_add_zone_reports_a_failed_rollback():
+    """
+        MYT-631: a rollback step that fails is named in the FAILED
+        message.
+    """
+    zone_path = "/var/named/db.example.test"
+    runner = _MockCommandRunner()
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    _seed_cat(runner, path="/etc/named.conf", body="")
+    _seed_test_dash_e(runner, path=zone_path, exists=False)
+    runner.results[("named-checkzone", "example.test", zone_path)] = RunResult(
+        exit_code=1, stdout="", stderr="bad zone",
+    )
+    runner.results[("rm", "-f", zone_path)] = RunResult(
+        exit_code=1, stdout="", stderr="rm: busy",
+    )
+
+    manager = MacosDnsServerManager(
+        runner=runner, config=MacosDnsManagerConfig(elevated=True),
+    )
+    result = manager.add_zone(
+        name="example.test", spec=MacosDnsZoneSpec(name="example.test"),
+    )
+
+    testbase.assert_equal(result.status, MacosDnsActionStatus.FAILED)
+    testbase.assert_true(
+        "rollback of the zone file failed: rm: busy" in result.stderr,
+    )
     return

@@ -3,8 +3,12 @@
 
     Implements the cross-OS filesystem-quotas contract for macOS
     using the BSD ``quota`` family (``quotacheck``, ``quotaon``,
-    ``quotaoff``, ``setquota``, ``quota``, ``repquota``) plus a
-    ``mount`` parser for filesystem-type detection.  Every
+    ``quotaoff``, ``edquota``, ``quota``, ``repquota``) plus a
+    ``mount`` parser for filesystem-type detection.  macOS has no
+    ``setquota`` and its quotaon(8) has no ``-p`` (MYT-633): limits
+    are written with edquota(8) through an ``EDITOR`` script, and
+    the status is the presence of the ``.quota.ops.user`` /
+    ``.quota.ops.group`` files at the filesystem root (quotaon(8)).  Every
     command is dispatched through the injected
     :class:`ICommandRunner` so the manager works identically
     under local and SSH execution.
@@ -51,6 +55,7 @@
 """
 
 import os
+import shlex
 
 from dataclasses import dataclass, field
 from enum import Enum
@@ -71,10 +76,24 @@ from ccai.sysman.common.featurebase import (
 _QUOTACHECK = "quotacheck"
 _QUOTAON = "quotaon"
 _QUOTAOFF = "quotaoff"
-_SETQUOTA = "setquota"
+_EDQUOTA = "edquota"
 _QUOTA = "quota"
 _REPQUOTA = "repquota"
 _MOUNT = "mount"
+_TEST = "test"
+
+# quotaon(8) (macOS): quotas apply to a filesystem whose root holds
+# these files; their presence is the status get_quota_status reports.
+_OPS_USER_FILE = ".quota.ops.user"
+_OPS_GROUP_FILE = ".quota.ops.group"
+
+# edquota(8) has no non-interactive limit flags: it writes the limits
+# to a temporary file and runs ``$EDITOR <file>``.  The manager points
+# EDITOR at a small script kept in a private ``mktemp -d`` directory
+# (mode 0700, BSD mktemp(1)).
+_EDQUOTA_STAGING_PREFIX = "/tmp/ccai-edquota."
+_EDQUOTA_STAGING_TEMPLATE = _EDQUOTA_STAGING_PREFIX + "XXXXXXXX"
+_EDQUOTA_EDITOR_NAME = "editor"
 
 _BLOCK_BYTES = 1024
 
@@ -205,10 +224,11 @@ class MacosQuotaStatus:
                           BSD-style systems this collapses to the
                           same value as ``enabled``; the field
                           exists for cross-OS parity.
-        :param user_quotas_active: True when ``quotaon -p``
-                                   reports user quotas as on.
-        :param group_quotas_active: True when ``quotaon -p``
-                                    reports group quotas as on.
+        :param user_quotas_active: True when the filesystem root
+                                   holds ``.quota.ops.user``
+                                   (quotaon(8)).
+        :param group_quotas_active: True when the filesystem root
+                                    holds ``.quota.ops.group``.
         :param filesystem_type: Detected filesystem type
                                 (``"hfs"``, ``"apfs"``, ...) or
                                 ``None`` when undetectable.
@@ -608,15 +628,20 @@ class MacosFilesystemQuotasManager(BaseFeatureManager):
             For APFS mountpoints returns
             ``MacosQuotaStatus(enabled=False, enforcing=False,
             user_quotas_active=False, group_quotas_active=False,
-            filesystem_type="apfs")`` without invoking
-            ``quotaon``.
+            filesystem_type="apfs")`` without probing.
+
+            macOS quotaon(8) has no ``-p`` (MYT-633).  User / group
+            quotas count as active when the filesystem root holds
+            ``.quota.ops.user`` / ``.quota.ops.group`` (quotaon(8):
+            quotas apply to filesystems that have these files),
+            probed with ``test -f <mountpoint>/<file>``.
 
             :param mountpoint: The filesystem mountpoint.
 
             :returns: The :class:`MacosQuotaStatus`.
 
-            :raises MacosQuotaQueryError: when ``quotaon -p``
-                exits non-zero on a quota-aware mount.
+            :raises MacosQuotaQueryError: when ``test`` exits with
+                an error status (> 1) on a quota-aware mount.
         """
         fstype_value = self._best_effort_fstype(mountpoint=mountpoint)
 
@@ -631,18 +656,11 @@ class MacosFilesystemQuotasManager(BaseFeatureManager):
             )
             return disabled
 
-        command = [_QUOTAON, "-p", mountpoint]
-        run_result = self._runner.run(list(command), elevated=False)
-
-        if run_result.exit_code != 0:
-            raise MacosQuotaQueryError(
-                command=command,
-                exit_code=run_result.exit_code,
-                stderr=run_result.stderr,
-            )
-
-        user_active, group_active = _parse_quotaon_status(
-            stdout=run_result.stdout,
+        user_active = self._ops_file_present(
+            mountpoint=mountpoint, file_name=_OPS_USER_FILE,
+        )
+        group_active = self._ops_file_present(
+            mountpoint=mountpoint, file_name=_OPS_GROUP_FILE,
         )
         either_active = user_active or group_active
         rtnval = MacosQuotaStatus(
@@ -658,6 +676,34 @@ class MacosFilesystemQuotasManager(BaseFeatureManager):
     # ------------------------------------------------------------------
     # Internal helpers
     # ------------------------------------------------------------------
+
+    def _ops_file_present(
+        self,
+        *,
+        mountpoint: str,
+        file_name: str,
+    ) -> bool:
+        """
+            Return True when ``<mountpoint>/<file_name>`` exists, via
+            ``test -f`` (exit 0 true, 1 false).
+
+            :param mountpoint: The filesystem mountpoint.
+            :param file_name: ``.quota.ops.user`` or
+                              ``.quota.ops.group``.
+
+            :raises MacosQuotaQueryError: when ``test`` exits > 1.
+        """
+        path = "{}/{}".format(mountpoint.rstrip("/"), file_name)
+        command = [_TEST, "-f", path]
+        run_result = self._runner.run(list(command), elevated=False)
+        if run_result.exit_code not in (0, 1):
+            raise MacosQuotaQueryError(
+                command=command,
+                exit_code=run_result.exit_code,
+                stderr=run_result.stderr,
+            )
+        rtnval = run_result.exit_code == 0
+        return rtnval
 
     def _detect_fstype(
         self,
@@ -768,16 +814,11 @@ class MacosFilesystemQuotasManager(BaseFeatureManager):
         else:
             kind_flag = "-g"
 
-        command = [
-            _SETQUOTA,
-            kind_flag,
-            principal,
-            str(soft_kb),
-            str(hard_kb),
-            "0",
-            "0",
-            mountpoint,
-        ]
+        command = _edquota_command(
+            staging_dir=_EDQUOTA_STAGING_TEMPLATE,
+            kind_flag=kind_flag,
+            principal=principal,
+        )
 
         if self._config.dry_run:
             dry_result = MacosQuotaActionResult(
@@ -822,12 +863,122 @@ class MacosFilesystemQuotasManager(BaseFeatureManager):
                 )
                 return skipped
 
-        rtnval = self._dispatch(
-            command=command,
-            detail=principal,
+        rtnval = self._edquota_write(
             mountpoint=mountpoint,
             principal=principal,
+            kind_flag=kind_flag,
+            soft_kb=soft_kb,
+            hard_kb=hard_kb,
         )
+        return rtnval
+
+    def _edquota_write(
+        self,
+        *,
+        mountpoint: str,
+        principal: str,
+        kind_flag: str,
+        soft_kb: int,
+        hard_kb: int,
+    ) -> MacosQuotaActionResult:
+        """
+            Write the block limits with edquota(8) (MYT-633).
+
+            edquota writes the principal's limits to a temporary file
+            and runs ``$EDITOR <file>``; after the editor exits it
+            reads the file back and applies it.  The manager:
+
+            1. ``mktemp -d /tmp/ccai-edquota.XXXXXXXX`` (a 0700
+               directory, BSD mktemp(1));
+            2. ``tee <dir>/editor`` with a /bin/sh script that sets
+               ``limits (soft = S, hard = H)`` on the block line of
+               ``<mountpoint>`` (the line edquota starts with
+               ``<mountpoint>: ``), then ``chmod 700 <dir>/editor``;
+            3. ``env EDITOR=<dir>/editor edquota -u|-g <principal>``
+               (env(1) sets EDITOR after any sudo, so sudo's
+               environment reset does not drop it);
+            4. ``rm -rf <dir>``, also when a step fails.
+
+            Limits are in 1-KiB blocks, as edquota prints them.  The
+            inode limits are left as they are.
+
+            :param mountpoint: Filesystem mountpoint.
+            :param principal: Username or group name.
+            :param kind_flag: ``-u`` or ``-g``.
+            :param soft_kb: Soft block limit in KiB.
+            :param hard_kb: Hard block limit in KiB.
+
+            :returns: The edquota result, or FAILED naming the
+                      preparatory step that failed.
+        """
+        elevated = bool(self._config.elevated)
+        mktemp_command = ["mktemp", "-d", _EDQUOTA_STAGING_TEMPLATE]
+        mktemp_result = self._runner.run(
+            list(mktemp_command), elevated=elevated,
+        )
+        staging_dir = ""
+        if mktemp_result.stdout is not None:
+            staging_dir = mktemp_result.stdout.strip()
+        prefix = _EDQUOTA_STAGING_PREFIX
+        staging_ok = (
+            mktemp_result.exit_code == 0
+            and staging_dir.startswith(prefix)
+            and len(staging_dir) > len(prefix)
+            and "/" not in staging_dir[len(prefix):]
+            and "\n" not in staging_dir
+        )
+        if staging_ok is not True:
+            failed = MacosQuotaActionResult(
+                status=MacosQuotaActionStatus.FAILED,
+                detail=principal,
+                exit_code=mktemp_result.exit_code,
+                stdout=mktemp_result.stdout,
+                stderr=mktemp_result.stderr,
+                command=list(mktemp_command),
+                mountpoint=mountpoint,
+                principal=principal,
+                message="failed to create a private edquota editor directory",
+            )
+            return failed
+
+        editor_path = "{}/{}".format(staging_dir, _EDQUOTA_EDITOR_NAME)
+        try:
+            prepare_steps = [
+                (["tee", editor_path], _edquota_editor_script(
+                    mountpoint=mountpoint, soft_kb=soft_kb, hard_kb=hard_kb,
+                )),
+                (["chmod", "700", editor_path], None),
+            ]
+            for step_command, step_stdin in prepare_steps:
+                step_result = self._runner.run(
+                    list(step_command), elevated=elevated, stdin=step_stdin,
+                )
+                if step_result.exit_code != 0:
+                    failed = MacosQuotaActionResult(
+                        status=MacosQuotaActionStatus.FAILED,
+                        detail=principal,
+                        exit_code=step_result.exit_code,
+                        stdout=step_result.stdout,
+                        stderr=step_result.stderr,
+                        command=list(step_command),
+                        mountpoint=mountpoint,
+                        principal=principal,
+                        message="failed to write the edquota editor script",
+                    )
+                    return failed
+
+            rtnval = self._dispatch(
+                command=_edquota_command(
+                    staging_dir=staging_dir,
+                    kind_flag=kind_flag,
+                    principal=principal,
+                ),
+                detail=principal,
+                mountpoint=mountpoint,
+                principal=principal,
+            )
+        finally:
+            self._runner.run(["rm", "-rf", staging_dir], elevated=elevated)
         return rtnval
 
     def _query_principal_quota(
@@ -876,6 +1027,71 @@ class MacosFilesystemQuotasManager(BaseFeatureManager):
             principal_kind=principal_kind,
         )
         return rtnval
+
+
+# ----------------------------------------------------------------------
+# edquota helpers (module-scoped, pure functions)
+# ----------------------------------------------------------------------
+
+
+def _edquota_command(
+    *,
+    staging_dir: str,
+    kind_flag: str,
+    principal: str,
+) -> list[str]:
+    """
+        Build ``env EDITOR=<staging_dir>/editor edquota -u|-g
+        <principal>``.
+
+        :param staging_dir: The private editor directory (or the
+                            mktemp template for planned commands).
+        :param kind_flag: ``-u`` or ``-g``.
+        :param principal: Username or group name.
+    """
+    rtnval = [
+        "env",
+        "EDITOR={}/{}".format(staging_dir, _EDQUOTA_EDITOR_NAME),
+        _EDQUOTA,
+        kind_flag,
+        principal,
+    ]
+    return rtnval
+
+
+def _edquota_editor_script(
+    *,
+    mountpoint: str,
+    soft_kb: int,
+    hard_kb: int,
+) -> str:
+    """
+        Render the /bin/sh script edquota(8) runs as ``$EDITOR
+        <file>``.  It replaces ``limits (soft = N, hard = N)`` on the
+        line that starts with ``<mountpoint>: `` (the block-limit line
+        edquota writes for each filesystem) and leaves every other
+        line, the inode limits included, unchanged.  The mountpoint
+        reaches awk through the environment, so no character in it is
+        interpreted by awk or the shell.
+
+        :param mountpoint: Filesystem mountpoint.
+        :param soft_kb: Soft block limit in KiB.
+        :param hard_kb: Hard block limit in KiB.
+    """
+    limits = "limits (soft = {}, hard = {})".format(int(soft_kb), int(hard_kb))
+    lines = [
+        "#!/bin/sh",
+        "# ccai filesystemquotas: edquota(8) runs \"$EDITOR <file>\".",
+        "CCAI_FS={}".format(shlex.quote(mountpoint)),
+        "CCAI_LIMITS={}".format(shlex.quote(limits)),
+        "export CCAI_FS CCAI_LIMITS",
+        "edited=$(awk 'index($0, ENVIRON[\"CCAI_FS\"] \": \") == 1 "
+        "{ sub(/limits \\(soft = [0-9]+, hard = [0-9]+\\)/, "
+        "ENVIRON[\"CCAI_LIMITS\"]) } { print }' \"$1\") || exit 1",
+        "printf '%s\\n' \"$edited\" > \"$1\"",
+    ]
+    rtnval = "\n".join(lines) + "\n"
+    return rtnval
 
 
 # ----------------------------------------------------------------------
@@ -1194,38 +1410,6 @@ def _build_quota_info_from_repquota_row(
         hard_inodes=hard_inodes,
         grace_period_seconds=grace_period_seconds,
     )
-    return rtnval
-
-
-def _parse_quotaon_status(
-    *,
-    stdout: str,
-) -> tuple[bool, bool]:
-    """
-        Parse ``quotaon -p <mountpoint>`` output and return
-        ``(user_active, group_active)``.
-
-        :param stdout: Raw quotaon stdout.
-    """
-    user_active = False
-    group_active = False
-
-    for raw_line in stdout.splitlines():
-        stripped = raw_line.strip().lower()
-        if len(stripped) == 0:
-            continue
-
-        last_token = stripped.split()[-1]
-        is_on = last_token == "on"
-
-        if stripped.startswith("user quota"):
-            user_active = is_on
-            continue
-        if stripped.startswith("group quota"):
-            group_active = is_on
-            continue
-
-    rtnval = (user_active, group_active)
     return rtnval
 
 

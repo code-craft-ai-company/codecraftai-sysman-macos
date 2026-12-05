@@ -74,7 +74,7 @@ The feature works identically whether commands execute locally
 | `revoke_certificate` | `(alias, reason=None) → MacosCertIssuanceActionResult` | Remove from keychain |
 | `get_certificate` | `(alias) → MacosCertificateInfo \| None` | `security find-certificate` + parse |
 | `list_certificates` | `() → list[MacosCertificateInfo]` | Enumerate keychain |
-| `export_certificate` | `(alias, path, include_private_key=False) → MacosCertIssuanceActionResult` | `security export` to PEM (cert) or PKCS#12 (cert+key) |
+| `export_certificate` | `(alias, path, include_private_key=False, passphrase=None) → MacosCertIssuanceActionResult` | per alias: `security find-certificate -c -p` + `tee` (cert) or `openssl pkcs12 -export` (cert+key) |
 | `import_certificate` | `(path, alias) → MacosCertIssuanceActionResult` | `security import` |
 
 ### `MacosCertIssuanceManagerConfig`
@@ -171,15 +171,17 @@ class MacosCertIssuanceQueryError(Exception):
 | `revoke_certificate` | `security delete-certificate -c <alias> <keychain>` |
 | `get_certificate` | `security find-certificate -c <alias> -p <keychain>` then `openssl x509 -text` parse |
 | `list_certificates` | `security find-certificate -a -p <keychain>` then PEM-block split |
-| `export_certificate` (cert only) | `security export -k <keychain> -t certs -f pemseq -o <path>` |
-| `export_certificate` (with key) | `security export -k <keychain> -t identities -f pkcs12 -o <path>` |
+| `export_certificate` (cert only) | `security find-certificate -c <alias> -p <keychain>` then `tee <path>` (PEM on stdin) |
+| `export_certificate` (with key) | `openssl pkcs12 -export -in <cert_dir>/<alias>.pem -inkey <cert_dir>/<alias>.key -name <alias> -out <path> -passout stdin` (passphrase on stdin) |
 | `import_certificate` | `security import <path> -k <keychain>` |
 
 The export-with-private-key path produces a PKCS#12 (PFX-equivalent)
-bundle, which is the macOS-native cert+key envelope.  The export
-passphrase, when supplied, flows through runner `stdin` via the
-`_sanitise_security_passphrases` helper so no secret bytes appear on
-argv or in the recorded `command` field.
+bundle of the alias's stored certificate and key only (MYT-284:
+security(1) `export` has no item selector, so it would export every
+identity of the keychain, and takes its passphrase from `-P` or a GUI
+prompt).  The export passphrase is required and flows through runner
+`stdin` (`-passout stdin`, openssl(1) "PASS PHRASE ARGUMENTS"), so no
+secret bytes appear on argv or in the recorded `command` field.
 
 ---
 
@@ -248,7 +250,7 @@ contain the secret.
 
 *For any* call to `export_certificate` whose destination path
 already byte-matches the source, the runner SHALL NOT receive a
-`security export` command and the result SHALL be `SKIPPED`.
+`tee` / `openssl pkcs12` write and the result SHALL be `SKIPPED`.
 
 **Validates: Requirement 8.5**
 
@@ -299,8 +301,8 @@ class ICommandRunner(Protocol):
 | Find all | `security find-certificate -a -p <keychain>` |
 | Import | `security import <path> -k <keychain>` |
 | Delete | `security delete-certificate -c <alias> <keychain>` |
-| Export PEM | `security export -k <keychain> -t certs -f pemseq -o <path>` |
-| Export PKCS#12 | `security export -k <keychain> -t identities -f pkcs12 -o <path>` |
+| Export PEM | `security find-certificate -c <alias> -p <keychain>` then `tee <path>` (PEM on stdin) |
+| Export PKCS#12 | `openssl pkcs12 -export -in <cert_dir>/<alias>.pem -inkey <cert_dir>/<alias>.key -name <alias> -out <path> -passout stdin` (passphrase on stdin) |
 | Read source | `cat <path>` |
 | Write | `tee <dest>` (content on stdin) |
 | Compare | `cmp -s <src> <dest>` |
@@ -326,8 +328,9 @@ PEM produced by `security find-certificate`).  Above threshold ->
 `SKIPPED`.
 
 Before importing, the manager fingerprints the source PEM and
-compares against the keychain via `security find-certificate -Z
-<fp>`.  Match -> `SKIPPED`.
+compares it with the SHA-256 of every certificate listed by
+`security find-certificate -a -p <keychain>` (with the import's
+elevation, D38; MYT-190).  Match -> `SKIPPED`.
 
 Before exporting, the manager runs `cmp -s` between source and
 destination paths.  Match -> `SKIPPED`.

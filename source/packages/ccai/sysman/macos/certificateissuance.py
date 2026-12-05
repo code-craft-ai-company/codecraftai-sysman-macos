@@ -34,12 +34,13 @@
     | ``list_certificates``  | ``security find-certificate -a -p``  |
     |                        | ``<keychain>`` then PEM-block split  |
     +------------------------+--------------------------------------+
-    | ``export_certificate`` | ``security export -k <keychain>``    |
-    |                        | ``-t certs -f pemseq -o <path>``     |
-    |                        | (cert only) or                       |
-    |                        | ``security export -k <keychain>``    |
-    |                        | ``-t identities -f pkcs12``          |
-    |                        | ``-o <path>`` (with key)             |
+    | ``export_certificate`` | ``security find-certificate -c``     |
+    |                        | ``<alias> -p <keychain>`` then       |
+    |                        | ``tee <path>`` (cert only) or        |
+    |                        | ``openssl pkcs12 -export -in <cert>``|
+    |                        | ``-inkey <key> -name <alias>``       |
+    |                        | ``-out <path> -passout stdin``       |
+    |                        | (with key, MYT-284)                  |
     +------------------------+--------------------------------------+
     | ``import_certificate`` | ``security import <path> -k``       |
     |                        | ``<keychain>``                       |
@@ -76,8 +77,8 @@
         through to the runner.  Reads do not elevate.
 
     Credential safety:
-        Export passphrases (when supplied) flow on runner ``stdin``
-        only.  The recorded ``command`` field is sanitised via
+        Export passphrases flow on runner ``stdin`` only (``openssl
+        pkcs12 -passout stdin``).  The recorded ``command`` field is sanitised via
         :func:`_sanitise_security_passphrases` before being
         captured on the result.
 """
@@ -113,6 +114,15 @@ _DEFAULT_CERT_DIR = "/etc/ccai/certs"
 
 _PEM_BEGIN = "-----BEGIN CERTIFICATE-----"
 _PEM_END = "-----END CERTIFICATE-----"
+
+# ``openssl req -newkey ec:<x>`` reads ``<x>`` as a parameter FILE, so
+# an EC key is requested by curve name instead.  Maps the spec's
+# ``key_length`` to the NIST curve of that size.
+_EC_CURVE_BY_KEY_LENGTH = {
+    256: "prime256v1",
+    384: "secp384r1",
+    521: "secp521r1",
+}
 
 
 MacosCertIssuanceActionStatus = ActionStatus
@@ -288,6 +298,34 @@ class MacosCertificateIssuanceManager(BaseFeatureManager):
     status_class = MacosCertIssuanceActionStatus
     feature_name = "certificate-issuance"
 
+    def __init__(
+        self,
+        runner,
+        config: Optional[MacosCertIssuanceManagerConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every dispatch.
+            :param config: Manager configuration.  Defaults to a fresh
+                           :class:`MacosCertIssuanceManagerConfig`.
+                           A plain :class:`FeatureConfig` is accepted
+                           as well: its ``dry_run`` and ``elevated``
+                           flags are carried over to a typed config
+                           holding the feature defaults.
+        """
+        if config is None:
+            config = MacosCertIssuanceManagerConfig()
+        elif (
+            isinstance(config, FeatureConfig)
+            and not isinstance(config, MacosCertIssuanceManagerConfig)
+        ):
+            config = MacosCertIssuanceManagerConfig(
+                dry_run=config.dry_run,
+                elevated=config.elevated,
+            )
+
+        super().__init__(runner=runner, config=config)
+        return
+
     # ------------------------------------------------------------------
     # Write verbs
     # ------------------------------------------------------------------
@@ -458,21 +496,31 @@ class MacosCertificateIssuanceManager(BaseFeatureManager):
             Export the alias's certificate (and optionally key) to
             ``path``.
 
-            With ``include_private_key=False`` (the default) the
-            output is a PEM-encoded certificate sequence.  With
-            ``include_private_key=True`` the output is a PKCS#12
-            (``.p12`` / ``.pfx``) bundle, which is the macOS-native
-            cert+key envelope; supply ``passphrase`` to protect the
-            bundle.  The passphrase, when supplied, flows on runner
-            ``stdin`` only — never on argv — and is redacted from the
-            recorded ``command`` field.
+            MYT-284: ``security export`` has no item selector (it
+            exports every item of the keychain) and reads a PKCS#12
+            passphrase from ``-P`` or a GUI prompt, never from stdin
+            (security(1)).  The export is therefore per alias:
+
+            * ``include_private_key=False`` (the default): the alias's
+              certificate is read with ``security find-certificate -c
+              <alias> -p <keychain>`` (security(1): ``-c`` matches on
+              name, ``-p`` prints PEM) and written to ``path`` with
+              ``tee``.
+            * ``include_private_key=True``: a PKCS#12 bundle is built
+              from the alias's stored certificate and key
+              (``<cert_dir>/<alias>.pem`` / ``.key``) with ``openssl
+              pkcs12 -export ... -passout stdin``; the passphrase is
+              required and travels on stdin only (openssl(1), "PASS
+              PHRASE ARGUMENTS": ``stdin`` reads the password from
+              standard input).
 
             :param alias: The caller-chosen alias.
             :param path: Destination filesystem path.
             :param include_private_key: When ``True``, produce a
                                         PKCS#12 bundle.  Default
                                         ``False``.
-            :param passphrase: Optional PKCS#12 export passphrase.
+            :param passphrase: PKCS#12 export passphrase; required
+                               when ``include_private_key`` is True.
 
             :returns: The :class:`MacosCertIssuanceActionResult`.
         """
@@ -489,22 +537,32 @@ class MacosCertificateIssuanceManager(BaseFeatureManager):
             return failed
 
         cfg = self._typed_config()
-        if include_private_key:
-            argv = [
-                cfg.security_cli, "export",
-                "-k", cfg.keychain,
-                "-t", "identities",
-                "-f", "pkcs12",
-                "-o", path,
-            ]
-        else:
-            argv = [
-                cfg.security_cli, "export",
-                "-k", cfg.keychain,
-                "-t", "certs",
-                "-f", "pemseq",
-                "-o", path,
-            ]
+        find_argv = [
+            cfg.security_cli, "find-certificate",
+            "-c", alias, "-p", cfg.keychain,
+        ]
+        tee_argv = ["tee", path]
+        pkcs12_argv = [
+            cfg.openssl_cli, "pkcs12", "-export",
+            "-in", self._alias_path(alias=alias),
+            "-inkey", self._alias_key_path(alias=alias),
+            "-name", alias,
+            "-out", path,
+            "-passout", "stdin",
+        ]
+
+        if include_private_key and (passphrase is None or len(passphrase) == 0):
+            failed = self._build_result(
+                status=MacosCertIssuanceActionStatus.FAILED,
+                alias=alias,
+                subject=existing_info.subject,
+                fingerprint=existing_info.fingerprint,
+                command=None,
+                detail=(
+                    "a passphrase is required to export the private key"
+                ),
+            )
+            return failed
 
         # Idempotency: if the destination already exists with the same
         # bytes we'd write, skip.  We compare via cmp -s on the stored
@@ -524,28 +582,65 @@ class MacosCertificateIssuanceManager(BaseFeatureManager):
                 )
                 return skipped
 
+        if include_private_key:
+            planned_argv = pkcs12_argv
+        else:
+            planned_argv = tee_argv
+
         if self._config.dry_run:
             dry = self._build_result(
                 status=MacosCertIssuanceActionStatus.DRY_RUN,
                 alias=alias,
                 subject=existing_info.subject,
                 fingerprint=existing_info.fingerprint,
-                command=_sanitise_security_passphrases(argv=argv),
+                command=_sanitise_security_passphrases(argv=planned_argv),
             )
             return dry
 
-        run_result = self._runner.run(
-            list(argv),
-            elevated=self._config.elevated,
-            stdin=passphrase,
-        )
+        if include_private_key:
+            run_result = self._runner.run(
+                list(pkcs12_argv),
+                elevated=self._config.elevated,
+                stdin=passphrase + "\n",
+            )
+            ran_argv = pkcs12_argv
+        else:
+            # The read feeds the write, so it uses its elevation (D38).
+            find_result = self._runner.run(
+                list(find_argv),
+                elevated=self._config.elevated,
+            )
+            pem_blocks: list = []
+            if find_result.exit_code == 0:
+                pem_blocks = _parse_pem_blocks(
+                    content=find_result.stdout or "",
+                )
+            if len(pem_blocks) == 0:
+                rtnval = MacosCertIssuanceActionResult(
+                    status=MacosCertIssuanceActionStatus.FAILED,
+                    detail="could not read the certificate of the alias",
+                    exit_code=find_result.exit_code,
+                    stdout=find_result.stdout,
+                    stderr=find_result.stderr,
+                    command=list(find_argv),
+                    alias=alias,
+                    subject=existing_info.subject,
+                    fingerprint=existing_info.fingerprint,
+                )
+                return rtnval
+            run_result = self._runner.run(
+                list(tee_argv),
+                elevated=self._config.elevated,
+                stdin=pem_blocks[0],
+            )
+            ran_argv = tee_argv
 
         if run_result.exit_code == 0:
             mapped_status = MacosCertIssuanceActionStatus.SUCCESS
         else:
             mapped_status = MacosCertIssuanceActionStatus.FAILED
 
-        sanitised_command = _sanitise_security_passphrases(argv=argv)
+        sanitised_command = _sanitise_security_passphrases(argv=ran_argv)
 
         rtnval = MacosCertIssuanceActionResult(
             status=mapped_status,
@@ -737,19 +832,31 @@ class MacosCertificateIssuanceManager(BaseFeatureManager):
         cert_path = self._alias_path(alias=spec.alias)
         key_path = self._alias_key_path(alias=spec.alias)
         csr_path = self._alias_csr_path(alias=spec.alias)
-        algorithm = spec.key_algorithm.lower()
-        algorithm_token = "{}:{}".format(algorithm, spec.key_length)
         subject = _format_subject(common_name=spec.common_name)
 
-        req_argv: list = [
-            cfg.openssl_cli,
-            "req",
-            "-newkey", algorithm_token,
+        newkey_arguments = _newkey_arguments(
+            key_algorithm=spec.key_algorithm,
+            key_length=spec.key_length,
+        )
+        if newkey_arguments is None:
+            unsupported = self._build_result(
+                status=MacosCertIssuanceActionStatus.FAILED,
+                alias=spec.alias,
+                subject=spec.common_name,
+                fingerprint=None,
+                command=[],
+                detail="unsupported_ec_key_length",
+            )
+            return unsupported
+
+        req_argv: list = [cfg.openssl_cli, "req"]
+        req_argv.extend(newkey_arguments)
+        req_argv.extend([
             "-nodes",
             "-keyout", key_path,
             "-out", csr_path,
             "-subj", subject,
-        ]
+        ])
 
         if self._config.dry_run:
             dry = self._build_result(
@@ -979,16 +1086,40 @@ class MacosCertificateIssuanceManager(BaseFeatureManager):
     ) -> bool:
         """
             Probe the keychain for a certificate whose SHA-256
-            thumbprint matches ``fingerprint`` via
-            ``security find-certificate -Z <fp> <keychain>``.
+            thumbprint matches ``fingerprint`` (MYT-190).
+
+            security(1) documents ``find-certificate -Z`` as an output
+            flag that takes no value, so the keychain is listed with
+            ``security find-certificate -a -p <keychain>`` and the
+            SHA-256 of each PEM is compared in Python.  The probe feeds
+            the import, so it runs with the write's elevation (D38).
+
+            :param fingerprint: Uppercase, no-colon SHA-256 fingerprint.
+
+            :returns: True when a certificate with that fingerprint is
+                      listed; False otherwise (including a failed
+                      listing, in which case the import runs and
+                      reports its own result).
         """
         cfg = self._typed_config()
         argv = [
             cfg.security_cli, "find-certificate",
-            "-Z", fingerprint, cfg.keychain,
+            "-a", "-p", cfg.keychain,
         ]
-        run_result = self._runner.run(list(argv), elevated=False)
-        rtnval = run_result.exit_code == 0
+        run_result = self._runner.run(
+            list(argv), elevated=self._config.elevated,
+        )
+        if run_result.exit_code != 0:
+            rtnval = False
+            return rtnval
+        rtnval = False
+        for pem in _parse_pem_blocks(content=run_result.stdout or ""):
+            candidate = _compute_fingerprint(
+                pem=pem, colonized=False, uppercase=True,
+            )
+            if candidate is not None and candidate == fingerprint:
+                rtnval = True
+                break
         return rtnval
 
     def _read_keychain_cert_info(
@@ -1337,6 +1468,44 @@ def _days_until(*, not_after: str) -> Optional[int]:
     now = datetime.now(tz=timezone.utc)
     delta = parsed - now
     rtnval = delta.days
+    return rtnval
+
+
+def _newkey_arguments(
+    *,
+    key_algorithm: str,
+    key_length: int,
+) -> Optional[list]:
+    """
+        Build the ``openssl req`` arguments that select the new key.
+
+        RSA (and any other algorithm that takes a size) uses
+        ``-newkey <algorithm>:<bits>``.  EC has no ``ec:<bits>`` form
+        (the value after ``ec:`` is a parameter file name), so it uses
+        ``-newkey ec -pkeyopt ec_paramgen_curve:<curve>``.
+
+        :param key_algorithm: ``"RSA"`` or ``"EC"`` (any case).
+        :param key_length: Key size in bits.
+
+        :returns: The argv fragment, or ``None`` when ``key_algorithm``
+                  is EC and no curve is known for ``key_length``.
+    """
+    algorithm = key_algorithm.lower()
+    if algorithm != "ec":
+        rtnval: Optional[list] = [
+            "-newkey", "{}:{}".format(algorithm, key_length),
+        ]
+        return rtnval
+
+    curve = _EC_CURVE_BY_KEY_LENGTH.get(key_length, None)
+    if curve is None:
+        rtnval = None
+        return rtnval
+
+    rtnval = [
+        "-newkey", "ec",
+        "-pkeyopt", "ec_paramgen_curve:{}".format(curve),
+    ]
     return rtnval
 
 

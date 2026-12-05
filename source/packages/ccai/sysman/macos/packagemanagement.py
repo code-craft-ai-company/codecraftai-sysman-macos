@@ -1117,10 +1117,16 @@ class MacosPackageManager(BaseFeatureManager):
                       ``entry`` does not carry the required ``name``
                       field.
         """
-        package_name = entry.get("name", "")
-        if len(package_name) == 0:
-            # Casks report under ``token`` rather than ``name``.
-            package_name = entry.get("token", "")
+        # A formula's ``name`` is its identifier (a string).  A cask's
+        # identifier is ``token``; its ``name`` is a list of display
+        # names, which must not become the package name.
+        package_name = ""
+        token_value = entry.get("token", "")
+        name_value = entry.get("name", "")
+        if isinstance(token_value, str) and len(token_value) > 0:
+            package_name = token_value
+        elif isinstance(name_value, str):
+            package_name = name_value
 
         if len(package_name) == 0:
             rtnval: Optional[MacosPackageInfo] = None
@@ -1149,6 +1155,9 @@ class MacosPackageManager(BaseFeatureManager):
                 version_field = first_installed.get("version", "")
                 if isinstance(version_field, str) and len(version_field) > 0:
                     version_value = version_field
+        elif isinstance(installed_entries, str) and len(installed_entries) > 0:
+            # Casks report the installed version as a plain string.
+            version_value = installed_entries
 
         homepage_value = entry.get("homepage", "")
         if isinstance(homepage_value, str) and len(homepage_value) > 0:

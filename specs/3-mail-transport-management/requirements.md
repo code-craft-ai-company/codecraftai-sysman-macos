@@ -245,9 +245,10 @@ under macOS's `sudo`-driven elevation model.
    every write verb (`set_mta_config`, `add_alias`, `remove_alias`,
    `test_mail_delivery`, `flush_queue`) and any chained
    `newaliases` / `launchctl kickstart` dispatches.
-2. WHEN performing reads (`get_mta_config`, `list_aliases`,
+2. WHEN performing read verbs (`get_mta_config`, `list_aliases`,
    `get_queue_status`) THE SYSTEM SHALL pass `elevated=False`
-   regardless of the config.
+   regardless of the config.  The `cat` of the aliases file inside
+   a write verb runs with the write's elevation (D38, MYT-191).
 3. WHEN `elevated=False` THE SYSTEM SHALL pass `elevated=False` on
    every path.
 

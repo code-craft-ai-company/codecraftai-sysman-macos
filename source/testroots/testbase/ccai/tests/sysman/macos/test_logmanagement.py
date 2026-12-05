@@ -651,3 +651,110 @@ def test_writes_elevate_when_configured_reads_do_not():
     elevated_reads = [c for c in read_calls if c["elevated"]]
     testbase.assert_equal(elevated_reads, [])
     return
+
+
+# ----------------------------------------------------------------------
+# MYT-118: tail_log is bounded (follow=True) or non-streaming
+# (follow=False)
+# ----------------------------------------------------------------------
+
+
+@dataclass
+class _TimeoutRecordingRunner:
+    """
+        ``ICommandRunner`` stand-in that also records the ``timeout``
+        handed to each ``run`` call.
+    """
+
+    stdout: str = ""
+    calls: list = field(default_factory=list)
+
+    def run(
+        self,
+        args: list,
+        *,
+        elevated: bool = False,
+        cwd: Optional[str] = None,
+        env: Optional[dict] = None,
+        stdin: Optional[str] = None,
+        timeout: Optional[float] = None,
+        on_output: Optional[Callable[[str], None]] = None,
+        on_error: Optional[Callable[[str], None]] = None,
+        capture_output: bool = True,
+    ) -> RunResult:
+        call_record = {
+            "args": list(args),
+            "elevated": elevated,
+            "timeout": timeout,
+        }
+        self.calls.append(call_record)
+        rtnval = RunResult(exit_code=0, stdout=self.stdout, stderr="")
+        return rtnval
+
+
+def test_tail_log_follow_bounds_the_stream_with_a_timeout():
+    """
+        MYT-118: ``log stream`` never exits on its own, so the
+        following tail hands the runner a timeout (30 s by default)
+        instead of blocking forever.
+    """
+    payload = _ndjson_lines([
+        {"timestamp": "t1", "subsystem": "s", "eventMessage": "alpha"},
+    ])
+    runner = _TimeoutRecordingRunner(stdout=payload)
+    manager = MacosLogManager(
+        runner=runner, config=MacosLogManagerConfig(),
+    )
+    yielded = list(manager.tail_log(name="s", follow=True))
+
+    testbase.assert_equal(len(yielded), 1)
+    testbase.assert_equal(len(runner.calls), 1)
+    testbase.assert_equal(runner.calls[0]["args"][:2], ["log", "stream"])
+    testbase.assert_equal(runner.calls[0]["timeout"], 30.0)
+    return
+
+
+def test_tail_log_follow_honours_configured_timeout():
+    """
+        MYT-118: ``MacosLogManagerConfig.tail_timeout`` is forwarded to
+        the runner.
+    """
+    runner = _TimeoutRecordingRunner()
+    manager = MacosLogManager(
+        runner=runner, config=MacosLogManagerConfig(tail_timeout=2.5),
+    )
+    list(manager.tail_log(name="s", follow=True))
+
+    testbase.assert_equal(runner.calls[0]["timeout"], 2.5)
+    return
+
+
+def test_tail_log_without_follow_uses_log_show():
+    """
+        MYT-118: ``follow=False`` runs the non-streaming ``log show
+        --last <window>`` and yields the backlog once.
+    """
+    payload = _ndjson_lines([
+        {"timestamp": "t1", "subsystem": "s", "eventMessage": "alpha"},
+        {"timestamp": "t2", "subsystem": "s", "eventMessage": "beta"},
+    ])
+    runner = _TimeoutRecordingRunner(stdout=payload)
+    manager = MacosLogManager(
+        runner=runner, config=MacosLogManagerConfig(default_window="5m"),
+    )
+    yielded = list(manager.tail_log(name="s", follow=False))
+
+    testbase.assert_equal(len(yielded), 2)
+    testbase.assert_equal(yielded[1].message, "beta")
+    testbase.assert_equal(len(runner.calls), 1)
+    testbase.assert_equal(
+        runner.calls[0]["args"],
+        [
+            "log", "show",
+            "--predicate", 'subsystem == "s"',
+            "--last", "5m",
+            "--style", "ndjson",
+        ],
+    )
+    testbase.assert_equal(runner.calls[0]["elevated"], False)
+    return

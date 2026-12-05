@@ -271,7 +271,15 @@ $TTL    3600
                 86400 )             ; Minimum TTL
 ;
 @       IN      NS      ns1.<name>.
+ns1     IN      A       <name_server_address or 127.0.0.1>
 ```
+
+The `ns1` address record (AAAA when the address contains `:`)
+is required: `named-checkzone` refuses a zone whose in-zone NS
+target has no address record (MYT-631).  The address comes from
+`MacosDnsZoneSpec.name_server_address`; an address that is not
+made of hex digits, `.` and `:` is refused with `FAILED` before
+anything is written.
 
 Identical to the Ubuntu manager modulo the comment header —
 this consistency is intentional so cross-OS playbooks see
@@ -302,9 +310,13 @@ command.  macOS ships `named-checkconf` and
 The `_validate_configuration` helper invokes both validators
 in order: `named-checkconf` first, then (when both arguments
 are supplied) `named-checkzone`.  A non-zero exit from either
-flips the verb's status to `FAILED`, the reload command is
-suppressed, and the file mutations remain on disk for
-forensic inspection.
+flips the verb's status to `FAILED` and the reload command is
+suppressed.  For `add_zone` (MYT-631) the rejected files are kept
+as `<named.conf>.rejected` and `<zone file>.rejected` for
+inspection, and the live files are rolled back: `named.conf` gets
+its previous content and the zone file its previous content (or
+is removed when the verb created it).  A rollback step that fails
+is appended to the `FAILED` message.
 
 ---
 
@@ -314,16 +326,20 @@ forensic inspection.
 
 1. Resolve the zone-data file path.
 2. When `config.dry_run` → `DRY_RUN`.
-3. Read `named.conf`; probe the zone file via `test -e`.
+3. Read `named.conf`; probe the zone file via `test -e` (both
+   with the write's elevation).
 4. When the sentinel block is present AND the zone file
    exists → `SKIPPED`.
-5. Render the zone block and zone-data file body.
-6. Dispatch `tee /etc/named.conf` → on failure, return
+5. When the zone file exists, read it (kept for rollback).
+6. Render the zone block and zone-data file body.
+7. Dispatch `tee /etc/named.conf` → on failure, return
    `FAILED`.
-7. Dispatch `tee <zone_file>` → on failure, return
+8. Dispatch `tee <zone_file>` → on failure, roll back
+   `named.conf` and return `FAILED`.
+9. Validate via `named-checkconf` then `named-checkzone` → on
+   failure, keep the `.rejected` copies, roll back and return
    `FAILED`.
-8. Validate via `named-checkconf` then `named-checkzone`.
-9. Dispatch `rndc reconfig`.
+10. Dispatch `rndc reconfig`.
 
 ### `remove_zone(name)`
 
@@ -391,7 +407,7 @@ Dry-run disables every mutating dispatch (`tee`, `rm`,
 
 | Situation                                     | Behaviour                          |
 |-----------------------------------------------|------------------------------------|
-| `elevated=True`, write verb (incl. validators)| Pass `elevated=True` to runner.    |
+| `elevated=True`, write verb (incl. validators and the `cat` / `test -e` reads and probes that feed it, D38) | Pass `elevated=True` to runner. |
 | `elevated=True`, read verb                    | Do NOT elevate.                    |
 | `elevated=False`                              | Never elevate.                     |
 | `rndc zonestatus <zone>`                      | Read-class verb; never elevates.   |
@@ -415,7 +431,7 @@ restarts are delegated to `3-service-management`.
    `named-checkzone`) exit zero.
 3. **Strict-monotonic SOA serial.** Every record-write
    strictly increases the serial.
-4. **Reads never elevate.**
+4. **Read verbs never elevate.**
 5. **Dry-run honours.** Every mutating dispatch is gated on
    `config.dry_run is False`.
 
@@ -458,7 +474,7 @@ this pilot.  They are recorded as follow-ups in `tasks.md`:
 - One `get_zone_status` parser test.
 - One serial-bump test.
 - One elevation test.
-- One reads-never-elevate test.
+- One read-verbs-never-elevate test.
 - One failure-surfacing test.
 
 ---

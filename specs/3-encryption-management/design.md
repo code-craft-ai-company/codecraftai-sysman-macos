@@ -15,13 +15,13 @@ implementations side-by-side.
 |---|---|---|---|
 | Backend | FileVault (`fdesetup`) for boot; APFS encryption (`diskutil apfs`) for data | LUKS (`cryptsetup`) | BitLocker (PowerShell `BitLocker` module) |
 | Volume identity | Mount point (`/`, `/Volumes/Data`) or APFS volume UUID | Block-device path (`/dev/sda3`) plus mapping name | Drive letter (`C:`) |
-| Format verb | `fdesetup enable -user <user> -inputplist` (boot) or `diskutil apfs encryptVolume <volume> -user <user>` (data) | `cryptsetup luksFormat --type luks2 --cipher <c> --key-size <k>` | `Enable-BitLocker -EncryptionMethod XtsAes256 -PasswordProtector` |
+| Format verb | `fdesetup enable -user <user> -inputplist` (boot) or `diskutil apfs encryptVolume <volume> -user <user> -stdinpassphrase` (data) | `cryptsetup luksFormat --type luks2 --cipher <c> --key-size <k>` | `Enable-BitLocker -EncryptionMethod XtsAes256 -PasswordProtector` |
 | Erase / disable verb | `fdesetup disable` (boot, non-destructive) or `diskutil apfs decryptVolume <volume>` (data, DESTRUCTIVE) | `cryptsetup erase <device>` (DESTRUCTIVE) | `Disable-BitLocker -MountPoint <letter>:` |
 | Status verb | `fdesetup status` (boot) or `diskutil info -plist <volume>` (data) | `cryptsetup luksDump <device>` + `cryptsetup status <name>` | `Get-BitLockerVolume -MountPoint <letter>:` |
 | List verb | `diskutil apfs list -plist` filtered to encrypted volumes | `lsblk -J ...` filtered to `crypto_LUKS` | `Get-BitLockerVolume \| ConvertTo-Json` |
-| Rotate-key verb | `fdesetup changerecovery -personal` (boot only) | `cryptsetup luksChangeKey` (old + new on stdin) | `Add-BitLockerKeyProtector` then `Remove-BitLockerKeyProtector` (old) |
-| Backup recovery key verb | `fdesetup showrecoverykey` then `tee <path>` | `cryptsetup luksHeaderBackup --header-backup-file <path>` | `(Get-BitLockerVolume).KeyProtector` filtered to `RecoveryPassword` then write to path |
-| Unlock verb | `diskutil apfs unlockVolume <volume>` (data only — boot is implicit) | `cryptsetup luksOpen <device> <name>` | `Unlock-BitLocker -MountPoint <letter>: -Password $secure` |
+| Rotate-key verb | `fdesetup changerecovery -personal -inputplist -outputplist`, credentials plist on stdin (boot only) | `cryptsetup luksChangeKey` (old + new on stdin) | `Add-BitLockerKeyProtector` then `Remove-BitLockerKeyProtector` (old) |
+| Backup recovery key verb | not supported: `FAILED` (`detail="backup_recovery_key_not_supported_on_macos"`), nothing run: fdesetup(8) cannot reveal the current personal recovery key; use `rotate_key` | `cryptsetup luksHeaderBackup --header-backup-file <path>` | `(Get-BitLockerVolume).KeyProtector` filtered to `RecoveryPassword` then write to path |
+| Unlock verb | `diskutil apfs unlockVolume <volume> -stdinpassphrase` (data only — boot is implicit) | `cryptsetup luksOpen <device> <name>` | `Unlock-BitLocker -MountPoint <letter>: -Password $secure` |
 | Passphrase delivery | runner `stdin` (NEVER on argv); fdesetup uses an XML plist on stdin via `-inputplist` | runner `stdin` (NEVER on argv) | inside the PowerShell scriptblock; recorded argv has the literal redacted via regex |
 | Destructive guard | `config.allow_destructive` gates `disable_encryption` (both kinds) | `config.allow_destructive` gates `disable_encryption` | `config.allow_destructive` gates `Disable-BitLocker` |
 | Elevation | `sudo fdesetup ...` / `sudo diskutil ...` for writes; reads need no elevation | `sudo cryptsetup ...` for writes; reads need no elevation | UAC token / Administrator session for writes |
@@ -124,13 +124,13 @@ contract is at
 
 | Method | Signature | Description |
 |---|---|---|
-| `enable_encryption` | `(volume, spec) → MacosEncryptionActionResult` | Routes to `fdesetup enable -inputplist` (boot) or `diskutil apfs encryptVolume` (data); passphrase via stdin; idempotent via boot/data status probe |
+| `enable_encryption` | `(volume, spec, *, recovery_key_path=None) → MacosEncryptionActionResult` | Routes to `fdesetup enable -inputplist [-outputplist]` (boot) or `diskutil apfs encryptVolume` (data); passphrase via stdin; idempotent via boot/data status probe; with `recovery_key_path` the key is written 0600 and redacted from the result, without it the result carries the key (sensitive) |
 | `disable_encryption` | `(volume) → MacosEncryptionActionResult` | Routes to `fdesetup disable` (boot) or `diskutil apfs decryptVolume` (data); DESTRUCTIVE; gated by `config.allow_destructive` |
 | `get_encryption_status` | `(volume) → MacosEncryptionStatus` | Routes to `fdesetup status` (boot) or `diskutil info -plist` (data) |
 | `list_encrypted_volumes` | `() → list[MacosEncryptedVolumeInfo]` | `diskutil apfs list -plist`; emits one row per encrypted volume |
-| `rotate_key` | `(volume) → MacosEncryptionActionResult` | `fdesetup changerecovery -personal` (boot only — data volumes return FAILED with a descriptive detail) |
-| `backup_recovery_key` | `(volume, path) → MacosEncryptionActionResult` | `fdesetup showrecoverykey` then `tee <path>` with the key on stdin (boot only) |
-| `unlock_volume` | `(volume, passphrase) → MacosEncryptionActionResult` | `diskutil apfs unlockVolume <volume>` with passphrase via stdin (data only — boot returns SKIPPED) |
+| `rotate_key` | `(volume, *, user, passphrase, recovery_key_path) → MacosEncryptionActionResult` | `fdesetup changerecovery -personal -inputplist -outputplist` with credentials on stdin; new key saved 0600 to `recovery_key_path` (boot only — data volumes return FAILED with a descriptive detail) |
+| `backup_recovery_key` | `(volume, path) → MacosEncryptionActionResult` | `FAILED` (`detail="backup_recovery_key_not_supported_on_macos"`), nothing run: fdesetup(8) cannot reveal the current personal recovery key; use `rotate_key` |
+| `unlock_volume` | `(volume, passphrase) → MacosEncryptionActionResult` | `diskutil apfs unlockVolume <volume> -stdinpassphrase` with passphrase via stdin (data only — boot returns SKIPPED) |
 
 ### `MacosEncryptionManagerConfig`
 
@@ -213,13 +213,15 @@ class MacosEncryptedVolumeInfo:
 
 ## Key Method Designs
 
-### `enable_encryption(volume, spec)`
+### `enable_encryption(volume, spec, *, recovery_key_path=None)`
 
 1. Classify the volume.  Build the boot-or-data argv per the
-   classification.
+   classification; boot with `recovery_key_path` appends
+   `-outputplist`.
 2. If `dry_run`, return `DRY_RUN`.
-3. Validate `spec.passphrase` and `spec.user` — return FAILED with a
-   descriptive detail when either is missing.
+3. Validate `recovery_key_path` (boot only, non-empty), then
+   `spec.passphrase` and `spec.user` — return FAILED with a
+   descriptive detail when invalid or missing.
 4. Probe the encrypted state.  Return `SKIPPED` when already
    encrypted.
 5. For boot: build the `<plist>` payload via :func:`plistlib.dumps`
@@ -227,9 +229,20 @@ class MacosEncryptedVolumeInfo:
    `fdesetup enable -user <user> -inputplist` with the plist on
    stdin.
 6. For data: dispatch
-   `diskutil apfs encryptVolume <volume> -user <user>` with the
-   passphrase on stdin.
+   `diskutil apfs encryptVolume <volume> -user <user>
+   -stdinpassphrase` with the passphrase on stdin.
 7. Mark `requires_reboot=True` for boot results.
+8. D39 — without `recovery_key_path` the stdout is returned unchanged
+   and carries the personal recovery key (the result is sensitive).
+   With it, on SUCCESS: parse the `-outputplist` stdout (fdesetup(8))
+   and take a non-empty `RecoveryKey` string (conservative: nothing
+   else is matched).  Not found → FAILED `recovery_key_not_recognised`
+   with the raw stdout kept and nothing written.  Found → write it
+   0600 (`touch`, `chmod 600`, `dd of=<path>`, shared with
+   `rotate_key`) and replace every occurrence in stdout / stderr with
+   `<recovery-key-redacted>`; a failed write gives FAILED
+   `recovery_key_write_failed` (key still redacted; `rotate_key`
+   issues a new one).
 
 ### `disable_encryption(volume)`
 
@@ -264,26 +277,35 @@ class MacosEncryptedVolumeInfo:
 
 1. Classify; reject with FAILED+detail when the volume is `DATA`
    (macOS native tooling does not expose APFS-data rotation).
-2. Build `fdesetup changerecovery -personal` argv.
+2. Build `fdesetup changerecovery -personal -inputplist -outputplist` argv.
 3. If `dry_run`, return `DRY_RUN`.
-4. Dispatch.  No idempotency guard (unconditional).
+4. FAILED without dispatch when `user` / `passphrase` or the key path
+   is missing.
+5. Dispatch with the `Username` / `Password` plist on stdin.  No
+   idempotency guard (unconditional).
+6. Take `RecoveryKey` from the output plist (FAILED when absent) and
+   write it: `touch <path>`, `chmod 600 <path>`, `dd of=<path>` with
+   the key on stdin.  The result carries the fdesetup argv and an
+   empty `stdout`.  (`install -m 600 /dev/stdin` is not used: BSD
+   install(1) copies regular files only.)
 
 ### `backup_recovery_key(volume, path)`
 
-1. Classify; reject with FAILED+detail when the volume is `DATA`.
-2. Build `fdesetup showrecoverykey` argv.
-3. If `dry_run`, return `DRY_RUN`.
-4. Dispatch.  Capture `stdout` from the runner.
-5. Dispatch `tee <path>` with the captured key on stdin.
-6. Wrap the tee result.  The first command (showrecoverykey) is
-   recorded on the result's `command` field; the tee call is an
-   internal implementation detail.
+Always returns `FAILED` with
+`detail="backup_recovery_key_not_supported_on_macos"`, `command=[]`
+and a `stderr` saying that macOS cannot reveal the current personal
+recovery key and pointing to `rotate_key`; nothing is run, also in
+dry-run.  fdesetup(8) has no `showrecoverykey`: a personal key is
+printed only when `enable` or `changerecovery` creates it, and
+capturing one here would rotate it, silently invalidating a key
+already escrowed elsewhere (MYT-632).  `rotate_key` writes the new key
+0600 to its `recovery_key_path`.
 
 ### `unlock_volume(volume, passphrase)`
 
 1. Classify; return SKIPPED with
    `detail="boot_volume_unlock_is_implicit"` when boot.
-2. Build `diskutil apfs unlockVolume <volume>` argv.
+2. Build `diskutil apfs unlockVolume <volume> -stdinpassphrase` argv.
 3. If `dry_run`, return `DRY_RUN`.
 4. Probe `diskutil info -plist`'s `Locked` key.  When `False`,
    return SKIPPED.
@@ -310,9 +332,9 @@ argument on every verb entry:
 
 Some verbs are intentionally one-sided:
 
-- `rotate_key` and `backup_recovery_key` operate ONLY on the boot
-  volume (fdesetup-only).  Data-volume calls return FAILED with a
-  descriptive detail.
+- `rotate_key` operates ONLY on the boot volume (fdesetup-only).
+  Data-volume calls return FAILED with a descriptive detail.
+  `backup_recovery_key` returns FAILED for every volume (MYT-632).
 - `unlock_volume` operates ONLY on data volumes.  Boot-volume calls
   return SKIPPED with `detail="boot_volume_unlock_is_implicit"`.
 
@@ -324,13 +346,14 @@ Passphrase bytes flow through the runner's `stdin` parameter; they
 NEVER appear on argv.  Two delivery patterns exist:
 
 **Direct stdin** (data-volume verbs).  `diskutil apfs encryptVolume`
-and `diskutil apfs unlockVolume` read the passphrase interactively
-when the `-passphrase` flag is omitted; the runner satisfies that
-prompt by writing the passphrase string to stdin:
+and `diskutil apfs unlockVolume` read the passphrase from stdin when
+`-stdinpassphrase` is given (diskutil(8); without it they prompt on
+the terminal); the runner writes the passphrase string to stdin:
 
 ```python
 self._runner.run(
-    ["diskutil", "apfs", "encryptVolume", volume, "-user", user],
+    ["diskutil", "apfs", "encryptVolume", volume, "-user", user,
+     "-stdinpassphrase"],
     elevated=True,
     stdin=passphrase,             # <- passphrase here
 )
@@ -363,11 +386,12 @@ PowerShell scriptblock that embeds the passphrase as a literal
 inside the script — handles the same problem differently and
 applies a regex-based redaction step before recording the argv.
 
-The recovery-key backup flow has its own hygiene contract.
-`fdesetup showrecoverykey` returns the key on stdout; the manager
-captures it into a local Python variable, immediately writes it to
-the destination path via `tee` on stdin, and never holds it in a
-named field beyond the local frame.
+The recovery-key flow has its own hygiene contract.
+`fdesetup changerecovery -personal -inputplist -outputplist` prints
+the new key in a plist on stdout; the manager takes it into a local
+variable, writes it to a file made mode 0600 first (`touch`, `chmod
+600`, then `dd of=<path>`, which does not echo it to stdout), and
+returns a result with an empty `stdout`.
 
 ---
 

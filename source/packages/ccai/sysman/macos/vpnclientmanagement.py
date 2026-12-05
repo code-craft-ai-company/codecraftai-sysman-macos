@@ -22,7 +22,7 @@ import os
 
 from dataclasses import dataclass
 from enum import Enum
-from typing import Dict, List, Optional
+from typing import Dict, List, Optional, Tuple
 
 from ccai.aspects.aspects import Aspects
 from ccai.interfaces.icommandrunner import ICommandRunner, RunResult
@@ -59,7 +59,12 @@ _TWINGATE_PKG_ID = "com.twingate.connector"
 _DEFAULT_TAILSCALE_PLIST = "/Library/LaunchDaemons/com.tailscale.tailscaled.plist"
 _DEFAULT_TWINGATE_PLIST = "/Library/LaunchDaemons/com.twingate.connector.plist"
 _DEFAULT_TWINGATE_CONFIG = "/Library/Application Support/Twingate/connector.conf"
-_DEFAULT_PKG_CACHE_DIR = "/var/tmp/ccai/vpn-pkgs"
+_DEFAULT_PKG_CACHE_DIR = "/var/tmp"
+# MYT-024: every PKG install stages its download in a private directory
+# created by ``mktemp -d`` (mode 0700, owned by the account that runs
+# it) under :attr:`MacosVPNClientManagerConfig.pkg_cache_dir`.
+_PKG_STAGING_PREFIX = "ccai-vpn-pkg."
+_PKG_STAGING_TEMPLATE_SUFFIX = "XXXXXXXX"
 
 _TAILSCALE_UNINSTALL_SCRIPT = "/Library/Application Support/Tailscale/uninstall.sh"
 _TAILSCALE_STATE_DIR = "/Library/Tailscale"
@@ -102,14 +107,37 @@ class MacosVPNClientManagerConfig(VPNClientManagerConfig):
                                     Connector launchd plist.
         :param twingate_config_path: Absolute path of the Twingate
                                      connector configuration file.
-        :param pkg_cache_dir: Directory where downloaded ``.pkg`` files
-                              are staged before ``installer`` is run.
+        :param pkg_cache_dir: Parent directory in which each PKG install
+                              creates its private staging directory
+                              with ``mktemp -d`` (mode 0700); the
+                              directory and the downloaded ``.pkg``
+                              are removed after ``installer`` ran.  It
+                              must be a directory other users cannot
+                              rename entries in (root-owned, or sticky
+                              like the default ``/var/tmp``).
+        :param verify_pkg_signature: When True (the default), a
+                                     downloaded ``.pkg`` must pass
+                                     ``pkgutil --check-signature``
+                                     before ``installer`` is run.  Set
+                                     to False only for packages that
+                                     are known to be unsigned.
+        :param tailscale_pkg_team_id: Optional Developer ID team
+                                      identifier the Tailscale ``.pkg``
+                                      signature must carry.  ``None``
+                                      checks signature validity only.
+        :param twingate_pkg_team_id: Optional Developer ID team
+                                     identifier the Twingate ``.pkg``
+                                     signature must carry.  ``None``
+                                     checks signature validity only.
     """
     install_source: InstallSource = InstallSource.HOMEBREW
     tailscale_plist_path: str = _DEFAULT_TAILSCALE_PLIST
     twingate_plist_path: str = _DEFAULT_TWINGATE_PLIST
     twingate_config_path: str = _DEFAULT_TWINGATE_CONFIG
     pkg_cache_dir: str = _DEFAULT_PKG_CACHE_DIR
+    verify_pkg_signature: bool = True
+    tailscale_pkg_team_id: Optional[str] = None
+    twingate_pkg_team_id: Optional[str] = None
 
 
 class MacosVPNClientManager(VPNClientManagementBase):
@@ -292,9 +320,12 @@ class MacosVPNClientManager(VPNClientManagementBase):
 
             :returns: A :class:`MacosVPNActionResult`.
         """
-        pkg_path = self._tailscale_pkg_path(version=version)
+        pkg_name = self._tailscale_pkg_name(version=version)
         pkg_url = self._tailscale_pkg_url(version=version)
-        install_command = ["installer", "-pkg", pkg_path, "-target", "/"]
+        planned_path = self._planned_pkg_path(pkg_name=pkg_name)
+        install_command = [
+            "installer", "-pkg", planned_path, "-target", "/",
+        ]
 
         dry = self._short_circuit_dry_run(
             provider=VPNProvider.TAILSCALE,
@@ -322,20 +353,33 @@ class MacosVPNClientManager(VPNClientManagementBase):
             )
             return skipped
 
-        prep_failure = self._stage_pkg_download(
-            pkg_path=pkg_path,
+        staging_dir, prep_failure = self._stage_pkg_download(
+            pkg_name=pkg_name,
             pkg_url=pkg_url,
             provider=VPNProvider.TAILSCALE,
         )
         if prep_failure is not None:
             return prep_failure
 
-        rtnval = self._dispatch_write(
-            provider=VPNProvider.TAILSCALE,
-            command=install_command,
-            detail="install_tailscale (pkg)",
-            aspects=aspects,
-        )
+        pkg_path = "{}/{}".format(staging_dir, pkg_name)
+        install_command = ["installer", "-pkg", pkg_path, "-target", "/"]
+        try:
+            signature_failure = self._verify_pkg_signature(
+                pkg_path=pkg_path,
+                provider=VPNProvider.TAILSCALE,
+                team_id=self._mac_config.tailscale_pkg_team_id,
+            )
+            if signature_failure is not None:
+                rtnval = signature_failure
+            else:
+                rtnval = self._dispatch_write(
+                    provider=VPNProvider.TAILSCALE,
+                    command=install_command,
+                    detail="install_tailscale (pkg)",
+                    aspects=aspects,
+                )
+        finally:
+            self._remove_staging_dir(staging_dir=staging_dir)
         return rtnval
 
     # ------------------------------------------------------------------
@@ -357,9 +401,12 @@ class MacosVPNClientManager(VPNClientManagementBase):
 
             :returns: A :class:`MacosVPNActionResult`.
         """
-        pkg_path = self._twingate_pkg_path(version=version)
+        pkg_name = self._twingate_pkg_name(version=version)
         pkg_url = self._twingate_pkg_url(version=version)
-        install_command = ["installer", "-pkg", pkg_path, "-target", "/"]
+        planned_path = self._planned_pkg_path(pkg_name=pkg_name)
+        install_command = [
+            "installer", "-pkg", planned_path, "-target", "/",
+        ]
 
         dry = self._short_circuit_dry_run(
             provider=VPNProvider.TWINGATE,
@@ -387,20 +434,33 @@ class MacosVPNClientManager(VPNClientManagementBase):
             )
             return skipped
 
-        prep_failure = self._stage_pkg_download(
-            pkg_path=pkg_path,
+        staging_dir, prep_failure = self._stage_pkg_download(
+            pkg_name=pkg_name,
             pkg_url=pkg_url,
             provider=VPNProvider.TWINGATE,
         )
         if prep_failure is not None:
             return prep_failure
 
-        rtnval = self._dispatch_write(
-            provider=VPNProvider.TWINGATE,
-            command=install_command,
-            detail="install_twingate_connector",
-            aspects=aspects,
-        )
+        pkg_path = "{}/{}".format(staging_dir, pkg_name)
+        install_command = ["installer", "-pkg", pkg_path, "-target", "/"]
+        try:
+            signature_failure = self._verify_pkg_signature(
+                pkg_path=pkg_path,
+                provider=VPNProvider.TWINGATE,
+                team_id=self._mac_config.twingate_pkg_team_id,
+            )
+            if signature_failure is not None:
+                rtnval = signature_failure
+            else:
+                rtnval = self._dispatch_write(
+                    provider=VPNProvider.TWINGATE,
+                    command=install_command,
+                    detail="install_twingate_connector",
+                    aspects=aspects,
+                )
+        finally:
+            self._remove_staging_dir(staging_dir=staging_dir)
         return rtnval
 
     # ------------------------------------------------------------------
@@ -1310,36 +1370,59 @@ class MacosVPNClientManager(VPNClientManagementBase):
     # Path / URL helpers
     # ------------------------------------------------------------------
 
-    def _tailscale_pkg_path(self, *, version: Optional[str]) -> str:
+    def _tailscale_pkg_name(self, *, version: Optional[str]) -> str:
         """
-            Build the staging path of the Tailscale ``.pkg``.
+            Build the file name of the Tailscale ``.pkg``.
 
             :param version: Version pin, or ``None``.
 
-            :returns: Absolute file path under the configured cache
-                      directory.
+            :returns: The file name the package is staged under.
         """
         if version is not None and len(version) > 0:
-            file_name = "Tailscale-{}.pkg".format(version)
+            rtnval = "Tailscale-{}.pkg".format(version)
         else:
-            file_name = "Tailscale.pkg"
-        rtnval = "{}/{}".format(self._mac_config.pkg_cache_dir, file_name)
+            rtnval = "Tailscale.pkg"
         return rtnval
 
-    def _twingate_pkg_path(self, *, version: Optional[str]) -> str:
+    def _twingate_pkg_name(self, *, version: Optional[str]) -> str:
         """
-            Build the staging path of the Twingate ``.pkg``.
+            Build the file name of the Twingate ``.pkg``.
 
             :param version: Version pin, or ``None``.
 
-            :returns: Absolute file path under the configured cache
-                      directory.
+            :returns: The file name the package is staged under.
         """
         if version is not None and len(version) > 0:
-            file_name = "TwingateConnector-{}.pkg".format(version)
+            rtnval = "TwingateConnector-{}.pkg".format(version)
         else:
-            file_name = "TwingateConnector.pkg"
-        rtnval = "{}/{}".format(self._mac_config.pkg_cache_dir, file_name)
+            rtnval = "TwingateConnector.pkg"
+        return rtnval
+
+    def _staging_template(self) -> str:
+        """
+            Build the ``mktemp -d`` template of the private staging
+            directory (MYT-024).
+
+            :returns: ``<pkg_cache_dir>/ccai-vpn-pkg.XXXXXXXX``.
+        """
+        parent = self._mac_config.pkg_cache_dir.rstrip("/")
+        rtnval = "{}/{}{}".format(
+            parent,
+            _PKG_STAGING_PREFIX,
+            _PKG_STAGING_TEMPLATE_SUFFIX,
+        )
+        return rtnval
+
+    def _planned_pkg_path(self, *, pkg_name: str) -> str:
+        """
+            Build the package path shown before the staging directory
+            exists (dry-run and SKIPPED results).
+
+            :param pkg_name: File name of the package.
+
+            :returns: ``<mktemp template>/<pkg_name>``.
+        """
+        rtnval = "{}/{}".format(self._staging_template(), pkg_name)
         return rtnval
 
     def _tailscale_pkg_url(self, *, version: Optional[str]) -> str:
@@ -1373,48 +1456,70 @@ class MacosVPNClientManager(VPNClientManagementBase):
     def _stage_pkg_download(
         self,
         *,
-        pkg_path: str,
+        pkg_name: str,
         pkg_url: str,
         provider: VPNProvider,
-    ) -> Optional[VPNActionResult]:
+    ) -> Tuple[Optional[str], Optional[VPNActionResult]]:
         """
-            Ensure the staging directory exists and download the
-            ``.pkg`` to ``pkg_path``.
+            Create a private staging directory and download the
+            ``.pkg`` into it.
 
-            :param pkg_path: Local staging path for the ``.pkg``.
+            MYT-024: the directory is created with ``mktemp -d`` (BSD
+            mktemp(1): the directory is created with mode 0700, owned
+            by the account that runs it), so no other local user can
+            pre-create it or swap the package between the download and
+            ``installer``.  ``mktemp`` and ``curl`` run with the write
+            elevation of the install, so the (root-owned when elevated)
+            directory is writable by the download.  When the download
+            fails the directory is removed again.
+
+            :param pkg_name: File name the package is stored under.
             :param pkg_url: Download URL.
             :param provider: Provider tag for the result, when an
                              error result is returned.
 
-            :returns: ``None`` on success; a :class:`MacosVPNActionResult`
-                      with ``status=FAILED`` when a preparatory step
+            :returns: ``(staging_dir, None)`` on success;
+                      ``(None, failed_result)`` when a preparatory step
                       fails.
         """
-        mkdir_command = [
-            "mkdir", "-p", self._mac_config.pkg_cache_dir,
-        ]
-        mkdir_result = self._runner.run(
-            list(mkdir_command),
-            elevated=self._should_elevate(kind=VERB_KIND_WRITE),
+        write_elevated = self._should_elevate(kind=VERB_KIND_WRITE)
+        template = self._staging_template()
+        mktemp_command = ["mktemp", "-d", template]
+        mktemp_result = self._runner.run(
+            list(mktemp_command),
+            elevated=write_elevated,
         )
-        if mkdir_result.exit_code != 0:
+        staging_dir = ""
+        if mktemp_result.stdout is not None:
+            staging_dir = mktemp_result.stdout.strip()
+        staging_prefix = template[: -len(_PKG_STAGING_TEMPLATE_SUFFIX)]
+        staging_ok = (
+            mktemp_result.exit_code == 0
+            and staging_dir.startswith(staging_prefix)
+            and len(staging_dir) > len(staging_prefix)
+            and "/" not in staging_dir[len(staging_prefix):]
+            and "\n" not in staging_dir
+        )
+        if staging_ok is not True:
             failed = VPNActionResult(
                 status=VPNActionStatus.FAILED,
                 provider=provider,
-                detail="failed to create pkg cache dir",
-                exit_code=mkdir_result.exit_code,
-                stdout=mkdir_result.stdout,
-                stderr=mkdir_result.stderr,
-                command=mkdir_command,
+                detail="failed to create a private pkg staging directory",
+                exit_code=mktemp_result.exit_code,
+                stdout=mktemp_result.stdout,
+                stderr=mktemp_result.stderr,
+                command=mktemp_command,
             )
-            return failed
+            return None, failed
 
+        pkg_path = "{}/{}".format(staging_dir, pkg_name)
         curl_command = ["curl", "-fsSL", "-o", pkg_path, pkg_url]
         curl_result = self._runner.run(
             list(curl_command),
-            elevated=False,
+            elevated=write_elevated,
         )
         if curl_result.exit_code != 0:
+            self._remove_staging_dir(staging_dir=staging_dir)
             failed = VPNActionResult(
                 status=VPNActionStatus.FAILED,
                 provider=provider,
@@ -1424,9 +1529,95 @@ class MacosVPNClientManager(VPNClientManagementBase):
                 stderr=curl_result.stderr,
                 command=curl_command,
             )
-            return failed
+            return None, failed
 
-        rtnval: Optional[VPNActionResult] = None
+        return staging_dir, None
+
+    def _remove_staging_dir(self, *, staging_dir: str) -> None:
+        """
+            Remove a private staging directory created by
+            :meth:`_stage_pkg_download`, with the install's write
+            elevation.  A failed removal does not change the verb's
+            result (the directory is private to the installing
+            account).
+
+            :param staging_dir: Directory returned by ``mktemp -d``.
+        """
+        rm_command = ["rm", "-rf", staging_dir]
+        self._runner.run(
+            list(rm_command),
+            elevated=self._should_elevate(kind=VERB_KIND_WRITE),
+        )
+        return
+
+    def _verify_pkg_signature(
+        self,
+        *,
+        pkg_path: str,
+        provider: VPNProvider,
+        team_id: Optional[str],
+    ) -> Optional[VPNActionResult]:
+        """
+            Refuse to hand an unsigned (or wrongly signed) ``.pkg`` to
+            ``installer``.
+
+            ``installer`` run as root installs unsigned packages, so the
+            staged file is checked with ``pkgutil --check-signature``
+            first.  The check is skipped when
+            :attr:`MacosVPNClientManagerConfig.verify_pkg_signature` is
+            False.
+
+            :param pkg_path: Local staging path of the ``.pkg``.
+            :param provider: Provider tag for the result, when an
+                             error result is returned.
+            :param team_id: Developer ID team identifier the signature
+                            must carry, or ``None`` to accept any valid
+                            signature.
+
+            :returns: ``None`` when the signature is acceptable (or the
+                      check is disabled); a :class:`MacosVPNActionResult`
+                      with ``status=FAILED`` otherwise.
+        """
+        if self._mac_config.verify_pkg_signature is not True:
+            rtnval: Optional[VPNActionResult] = None
+            return rtnval
+
+        # The staging directory is private to the installing account
+        # (root when elevated), so the check runs with the write's
+        # elevation (D38: a probe that feeds a write is elevated).
+        check_command = ["pkgutil", "--check-signature", pkg_path]
+        check_result = self._runner.run(
+            list(check_command),
+            elevated=self._should_elevate(kind=VERB_KIND_WRITE),
+        )
+
+        check_stdout = check_result.stdout
+        if check_stdout is None:
+            check_stdout = ""
+
+        failure_detail: Optional[str] = None
+        if check_result.exit_code != 0:
+            failure_detail = "pkg signature check failed"
+        elif "no signature" in check_stdout.lower():
+            failure_detail = "pkg is not signed"
+        elif team_id is not None and len(team_id) > 0:
+            team_token = "({})".format(team_id)
+            if team_token not in check_stdout:
+                failure_detail = "pkg is not signed by the expected team"
+
+        if failure_detail is not None:
+            rtnval = VPNActionResult(
+                status=VPNActionStatus.FAILED,
+                provider=provider,
+                detail=failure_detail,
+                exit_code=check_result.exit_code,
+                stdout=check_result.stdout,
+                stderr=check_result.stderr,
+                command=check_command,
+            )
+            return rtnval
+
+        rtnval = None
         return rtnval
 
     def _require_elevation(

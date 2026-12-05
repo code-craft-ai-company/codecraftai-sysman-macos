@@ -329,7 +329,8 @@ def test_run_backup_now_dispatches_tmutil():
 def test_run_backup_now_dispatches_rsync():
     """
         run_backup_now with kind=RSYNC dispatches
-        ``rsync -aAXv --delete``.
+        ``rsync -aEv --delete`` (MYT-630: macOS rsync / openrsync use
+        ``-E`` for extended attributes and have no ``-A`` / ``-X``).
     """
     runner = _MockCommandRunner()
     runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
@@ -350,7 +351,7 @@ def test_run_backup_now_dispatches_rsync():
     ]
     testbase.assert_equal(len(rsync_calls), 1)
     argv = rsync_calls[0]["args"]
-    testbase.assert_equal(argv[1], "-aAXv")
+    testbase.assert_equal(argv[1], "-aEv")
     testbase.assert_equal(argv[2], "--delete")
     testbase.assert_equal(argv[-2], "/Users")
     testbase.assert_equal(argv[-1], "/Volumes/Backup/Users")
@@ -773,4 +774,163 @@ def test_action_result_carries_target_path():
 
     testbase.assert_equal(result.target_path, spec_path)
     testbase.assert_equal(result.job_id, spec.id)
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-117: the restic passphrase is supplied at run time
+# ----------------------------------------------------------------------
+
+
+def _seed_persisted_restic_spec(runner: _MockCommandRunner) -> MacosBackupJobSpec:
+    """
+        Seed the spec exactly as ``create_backup_job`` persists it:
+        with the passphrase replaced by the redaction sentinel.
+    """
+    spec = _make_spec_restic_encrypted()
+    spec_path = "{}/{}.json".format(_DEFAULT_JOB_DIR, spec.id)
+    persisted = _serialise_spec(spec=spec)
+    testbase.assert_true("***REDACTED***" in persisted)
+    testbase.assert_true("topsecret-passphrase" not in persisted)
+    _seed_cat(runner, path=spec_path, body=persisted)
+    return spec
+
+
+def _restic_calls(runner: _MockCommandRunner) -> list:
+    rtnval = [
+        c for c in runner.calls
+        if len(c["args"]) >= 1 and c["args"][0] == "restic"
+    ]
+    return rtnval
+
+
+def test_run_backup_now_restic_uses_passphrase_given_to_the_verb():
+    """
+        MYT-117: with the redacted on-disk spec, the passphrase given
+        to ``run_backup_now`` reaches restic on stdin and never on
+        argv.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    spec = _seed_persisted_restic_spec(runner)
+
+    manager = MacosBackupRestoreManager(
+        runner=runner, config=MacosBackupManagerConfig(elevated=True),
+    )
+    result = manager.run_backup_now(
+        job_id=spec.id, encryption_passphrase="topsecret-passphrase",
+    )
+
+    testbase.assert_equal(result.status, MacosBackupActionStatus.SUCCESS)
+    calls = _restic_calls(runner)
+    testbase.assert_equal(len(calls), 1)
+    argv = calls[0]["args"]
+    testbase.assert_true("--password-file=/dev/stdin" in argv)
+    for token in argv:
+        testbase.assert_true("topsecret-passphrase" not in token)
+    testbase.assert_equal(calls[0]["stdin"], "topsecret-passphrase")
+    for token in result.command:
+        testbase.assert_true("topsecret-passphrase" not in token)
+    return
+
+
+def test_restic_verbs_use_passphrase_from_config():
+    """
+        MYT-117: ``config.encryption_passphrase`` is the fallback for
+        run, restore and verify when the verb is not given one.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    spec = _seed_persisted_restic_spec(runner)
+
+    config = MacosBackupManagerConfig(
+        elevated=True, encryption_passphrase="from-config",
+    )
+    manager = MacosBackupRestoreManager(runner=runner, config=config)
+
+    manager.run_backup_now(job_id=spec.id)
+    manager.restore_from_backup(job_id=spec.id, target="/restore")
+    manager.verify_backup(job_id=spec.id)
+
+    calls = _restic_calls(runner)
+    testbase.assert_equal(len(calls), 3)
+    for call in calls:
+        testbase.assert_true("--password-file=/dev/stdin" in call["args"])
+        testbase.assert_equal(call["stdin"], "from-config")
+
+    # The passphrase is kept out of the config's repr.
+    testbase.assert_true("from-config" not in repr(config))
+    return
+
+
+def test_restic_verb_argument_takes_precedence_over_config():
+    """
+        MYT-117: the keyword of the verb wins over the config value.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    spec = _seed_persisted_restic_spec(runner)
+
+    config = MacosBackupManagerConfig(encryption_passphrase="from-config")
+    manager = MacosBackupRestoreManager(runner=runner, config=config)
+    manager.verify_backup(job_id=spec.id, encryption_passphrase="from-verb")
+
+    calls = _restic_calls(runner)
+    testbase.assert_equal(calls[0]["stdin"], "from-verb")
+    return
+
+
+def test_restic_without_runtime_passphrase_sends_no_stdin():
+    """
+        MYT-117: the redaction sentinel itself is never forwarded as a
+        passphrase.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    spec = _seed_persisted_restic_spec(runner)
+
+    manager = MacosBackupRestoreManager(runner=runner)
+    manager.run_backup_now(job_id=spec.id)
+
+    calls = _restic_calls(runner)
+    testbase.assert_equal(len(calls), 1)
+    testbase.assert_equal(calls[0]["stdin"], None)
+    testbase.assert_true(
+        "--password-file=/dev/stdin" not in calls[0]["args"],
+    )
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-630 (D38): Apple rsync flags
+# ----------------------------------------------------------------------
+
+
+def test_rsync_backup_and_restore_use_apple_rsync_flags():
+    """
+        MYT-630: both directions use ``-aEv``; neither passes the GNU
+        rsync 3 ``-A`` / ``-X`` letters the macOS rsync rejects.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    spec = _make_spec_rsync()
+    spec_path = "{}/{}.json".format(_DEFAULT_JOB_DIR, spec.id)
+    _seed_cat(runner, path=spec_path, body=_serialise_spec(spec=spec))
+
+    manager = MacosBackupRestoreManager(
+        runner=runner, config=MacosBackupManagerConfig(elevated=True),
+    )
+    manager.run_backup_now(job_id=spec.id)
+    manager.restore_from_backup(job_id=spec.id, target="/restore/Users")
+
+    rsync_calls = [c for c in runner.calls if c["args"][0] == "rsync"]
+    testbase.assert_equal(len(rsync_calls), 2)
+    for call in rsync_calls:
+        testbase.assert_equal(call["args"][1:3], ["-aEv", "--delete"])
+        flag_tokens = [
+            token for token in call["args"]
+            if token.startswith("-") and not token.startswith("--")
+        ]
+        for token in flag_tokens:
+            testbase.assert_true("A" not in token and "X" not in token)
     return

@@ -243,7 +243,9 @@ to surface with the underlying exit code and stderr.
 
 1. THE SYSTEM SHALL pass `elevated=True` for every write verb when
    `config.elevated=True`.
-2. THE SYSTEM SHALL pass `elevated=False` for every read verb.
+2. THE SYSTEM SHALL pass `elevated=False` for every read verb.  The
+   `cat` of a PAM file inside a write verb runs with the write's
+   elevation (D38, MYT-191).
 3. WHEN `config.dry_run=True` THE SYSTEM SHALL NOT invoke the runner
    for any write verb.
 4. WHEN the runner returns a non-zero exit code THE SYSTEM SHALL

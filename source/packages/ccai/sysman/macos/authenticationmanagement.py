@@ -39,7 +39,8 @@
     to it.
 
     File I/O policy:
-        Reads use ``cat`` with ``elevated=False``; writes use
+        Read verbs use ``cat`` with ``elevated=False`` (the ``cat``
+        inside a write verb uses the write's elevation, D38); writes use
         ``tee`` with ``elevated=True`` and the new content piped on
         ``stdin``.  This module does NOT consume an
         :class:`IFileOperator`.
@@ -50,7 +51,8 @@
         ``SKIPPED`` without invoking the runner for the write.
 
     Elevation policy:
-        Write verbs honour ``config.elevated``.  Reads
+        Write verbs honour ``config.elevated``, and so does the ``cat``
+        of a PAM file inside them (D38).  Read verbs
         (``get_auth_config``, ``list_auth_methods``,
         ``validate_auth_config``) never elevate.
 """
@@ -65,6 +67,11 @@ from ccai.sysman.common.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+)
+
+from ccai.sysman.macos.writesafety import (
+    READ_FAILED_MESSAGE,
+    read_failure_means_missing,
 )
 
 
@@ -566,7 +573,9 @@ class MacosAuthenticationManager(BaseFeatureManager):
         path = self._pam_path(basename=basename)
         write_command = [_TEE, path]
 
-        existing = self._read_file(path=path)
+        existing = self._read_file(
+            path=path, elevated=bool(self._config.elevated),
+        )
         existing_content = "" if existing is None else existing
         rendered_content = _render_pam_stack(entries=config.entries)
 
@@ -672,7 +681,23 @@ class MacosAuthenticationManager(BaseFeatureManager):
 
         for basename in subsystems:
             path = self._pam_path(basename=basename)
-            content = self._read_file(path=path)
+            content, read_failure = self._read_for_write(path=path)
+            if read_failure is not None:
+                # The file exists but its content is unknown: do not
+                # report the method as absent, and do not edit the
+                # other subsystems while this one is left as it is.
+                failed = MacosAuthActionResult(
+                    status=MacosAuthActionStatus.FAILED,
+                    detail=name,
+                    exit_code=read_failure.exit_code,
+                    stdout=read_failure.stdout,
+                    stderr=read_failure.stderr,
+                    command=[_CAT, path],
+                    subsystem=basename,
+                    method=name,
+                    message=READ_FAILED_MESSAGE,
+                )
+                return failed
             if content is None:
                 continue
 
@@ -827,21 +852,62 @@ class MacosAuthenticationManager(BaseFeatureManager):
         rtnval = "{}/{}".format(pam_dir, basename)
         return rtnval
 
-    def _read_file(self, *, path: str) -> Optional[str]:
+    def _read_file(
+        self,
+        *,
+        path: str,
+        elevated: bool = False,
+    ) -> Optional[str]:
         """
-            Read a file via ``cat`` without elevation.
+            Read a file via ``cat``.
 
             :param path: The absolute path.
+            :param elevated: ``False`` (the default) for a read verb;
+                             the write's elevation when the read feeds
+                             a write verb (D38).
 
             :returns: The file contents on success; ``None`` when
                       ``cat`` reports a non-zero exit code.
         """
         command = [_CAT, path]
-        run_result = self._runner.run(list(command), elevated=False)
+        run_result = self._runner.run(list(command), elevated=elevated)
         if run_result.exit_code != 0:
             rtnval: Optional[str] = None
             return rtnval
         rtnval = run_result.stdout
+        return rtnval
+
+    def _read_for_write(self, *, path: str) -> tuple:
+        """
+            Read the file a write verb is about to edit.
+
+            Unlike :meth:`_read_file` this tells a missing file apart
+            from a read that failed for another reason (permission
+            denied, transport failure), so an unreadable PAM file is
+            not mistaken for an absent one.
+
+            The read feeds the write, so it runs with the write's
+            elevation (D38); read verbs never elevate.
+
+            :param path: The absolute path to read.
+
+            :returns: ``(content, failure)``.  ``content`` is the file
+                      text, or ``None`` when the file is missing.
+                      ``failure`` is the failed ``RunResult`` when the
+                      current content could not be determined, else
+                      ``None``.
+        """
+        command = [_CAT, path]
+        run_result = self._runner.run(
+            list(command), elevated=self._config.elevated,
+        )
+        if run_result.exit_code == 0:
+            rtnval = (run_result.stdout, None)
+            return rtnval
+        if read_failure_means_missing(run_result=run_result):
+            rtnval = (None, None)
+            return rtnval
+        rtnval = (None, run_result)
         return rtnval
 
     def _build_result(

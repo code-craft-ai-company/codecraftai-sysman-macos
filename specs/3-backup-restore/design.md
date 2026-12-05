@@ -87,11 +87,15 @@ The manager NEVER constructs a subprocess directly and NEVER reaches into
 |-----------------------|------------------------------------------------------|--------------------------------------------|--------------------------------------------------|
 | `create_backup_job`   | `tee <job-path>` + `tmutil setdestination <dst>`     | `tee <job-path>`                           | `tee <job-path>`                                 |
 | `delete_backup_job`   | `rm -f <job-path>` + `tmutil removedestination <dst>`| `rm -f <job-path>`                         | `rm -f <job-path>`                               |
-| `run_backup_now`      | `tmutil startbackup --auto`                          | `rsync -aAXv --delete <src> <dst>`         | `restic backup --password-file=/dev/stdin`       |
+| `run_backup_now`      | `tmutil startbackup --auto`                          | `rsync -aEv --delete <src> <dst>`         | `restic backup --password-file=/dev/stdin`       |
 | `list_backups`        | `ls -1` + `cat` + `tmutil listbackups`               | `ls -1` + `cat`                            | `ls -1` + `cat`                                  |
-| `restore_from_backup` | `tmutil restore <backup_path> <target>`              | `rsync -aAXv --delete <dst> <target>`      | `restic restore latest --target <target>`        |
+| `restore_from_backup` | `tmutil restore <backup_path> <target>`              | `rsync -aEv --delete <dst> <target>`      | `restic restore latest --target <target>`        |
 | `verify_backup`       | `tmutil compare`                                     | best-effort `rsync -an --checksum`         | `restic check`                                   |
 | `get_job_status`      | read spec; report `last_run_status`                  | same                                       | same                                             |
+
+The rsync flags are `-aEv` (MYT-630): the rsync shipped with macOS
+(rsync 2.6.9, openrsync on current releases) has no `-A` / `-X`; Apple's
+rsync(1) and openrsync(1) document `-E` for extended attributes.
 
 The `tee` / `rm` / `cat` / `ls` invocations all run through the same
 `ICommandRunner`. There is no `IFileOperator` dependency.
@@ -222,7 +226,7 @@ backuprestore.py
 | Abstract `BackupKind` | macOS `MacosBackupKind` | Notes                                               |
 |-----------------------|-------------------------|-----------------------------------------------------|
 | `ARCHIVE`             | not directly supported  | Use `RSYNC` (mirror) or wrap `restic`.              |
-| `MIRROR`              | `RSYNC`                 | `rsync -aAXv --delete` mirror.                      |
+| `MIRROR`              | `RSYNC`                 | `rsync -aEv --delete` mirror.                      |
 | (deduplicating archive)| `RESTIC`               | Restic deduplicating snapshot store.                |
 | `TIME_MACHINE`        | `TIME_MACHINE`          | Native; the dominant macOS backup pattern.          |
 | `SYSTEM_IMAGE`        | not supported           | Windows-only.                                       |

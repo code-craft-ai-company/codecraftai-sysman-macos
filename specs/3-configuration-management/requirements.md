@@ -288,5 +288,7 @@ succeed.
 
 1. WHEN `elevated=True` THE SYSTEM SHALL pass `elevated=True` to the runner and
    file operator for every write verb.
-2. WHEN performing reads THE SYSTEM SHALL NOT pass `elevated=True`.
+2. WHEN performing read verbs THE SYSTEM SHALL NOT pass `elevated=True`.
+   The `cat` / `defaults read` idempotency probe inside a write verb
+   runs with the write's elevation (D38, MYT-191).
 3. WHEN `elevated=False` THE SYSTEM SHALL pass `elevated=False` on every path.

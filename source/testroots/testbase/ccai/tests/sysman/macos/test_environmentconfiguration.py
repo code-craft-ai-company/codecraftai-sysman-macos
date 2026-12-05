@@ -546,8 +546,9 @@ def test_unset_user_env_idempotent_when_absent():
 
 def test_reads_never_elevate_even_when_config_elevated():
     """
-        Reads (``launchctl getenv``, ``cat``, ``id``) MUST NOT elevate
-        even when config.elevated is True.
+        Read verbs (``launchctl getenv``, ``cat``, ``id``) MUST NOT
+        elevate even when config.elevated is True (D38: only reads that
+        feed a write elevate).
     """
     runner = _MockCommandRunner()
     runner.results[("launchctl", "getenv", "FOO")] = RunResult(
@@ -597,4 +598,278 @@ def test_failed_command_surfaces_stderr_in_result():
     testbase.assert_equal(result.exit_code, 1)
     testbase.assert_true("permission denied" in result.stderr)
     testbase.assert_equal(result.message, "launchctl_setenv_failed")
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-012: values are persisted literally, names are validated
+# ----------------------------------------------------------------------
+
+
+def _seed_empty_system_state(*, runner: _MockCommandRunner, name: str) -> None:
+    """
+        Seed a host where the variable is absent from the runtime and
+        ``/etc/zshenv`` does not exist.
+    """
+    runner.results[("launchctl", "getenv", name)] = RunResult(
+        exit_code=0, stdout="\n", stderr="",
+    )
+    runner.results[("cat", "/etc/zshenv")] = RunResult(
+        exit_code=1, stdout="",
+        stderr="cat: /etc/zshenv: No such file or directory",
+    )
+    return
+
+
+def test_set_system_env_escapes_shell_expansion_characters():
+    """
+        MYT-012: ``$``, backticks, backslashes and double quotes in a
+        value are backslash-escaped inside the double-quoted export so
+        zsh takes the value literally (no command substitution, no
+        parameter expansion).
+    """
+    value = '$(touch /tmp/pwn) `id` pa$$word C:\\dir "q"'
+    runner = _MockCommandRunner()
+    _seed_empty_system_state(runner=runner, name="BANNER")
+
+    manager = MacosEnvironmentConfigurationManager(
+        runner=runner,
+        config=MacosEnvironmentConfigurationManagerConfig(),
+    )
+    result = manager.set_system_env(name="BANNER", value=value)
+
+    testbase.assert_equal(result.status, MacosEnvActionStatus.SUCCESS)
+
+    tee_calls = [
+        c for c in runner.calls
+        if c["args"] == ["tee", "/etc/zshenv"]
+    ]
+    testbase.assert_equal(len(tee_calls), 1)
+    payload = tee_calls[0]["stdin"]
+
+    expected_line = (
+        'export BANNER="\\$(touch /tmp/pwn) \\`id\\` pa\\$\\$word '
+        'C:\\\\dir \\"q\\""'
+    )
+    testbase.assert_true(expected_line in payload.splitlines())
+
+    # No unescaped expansion character may be left in the export line.
+    export_lines = [
+        line for line in payload.splitlines()
+        if line.startswith("export BANNER=")
+    ]
+    testbase.assert_equal(len(export_lines), 1)
+    stripped = export_lines[0].replace("\\\\", "")
+    stripped = stripped.replace("\\$", "").replace("\\`", "")
+    testbase.assert_true("$" not in stripped)
+    testbase.assert_true("`" not in stripped)
+
+    # The runtime half still receives the literal value.
+    setenv_calls = [
+        c for c in runner.calls
+        if c["args"][:2] == ["launchctl", "setenv"]
+    ]
+    testbase.assert_equal(
+        setenv_calls[0]["args"], ["launchctl", "setenv", "BANNER", value],
+    )
+    return
+
+
+def test_escaped_value_reads_back_unchanged():
+    """
+        MYT-012: a value written with the new escaping is read back
+        verbatim from the sentinel block (round trip).
+    """
+    value = 'a$b `c` \\d "e"'
+    runner = _MockCommandRunner()
+    _seed_empty_system_state(runner=runner, name="RT")
+
+    manager = MacosEnvironmentConfigurationManager(
+        runner=runner,
+        config=MacosEnvironmentConfigurationManagerConfig(),
+    )
+    manager.set_system_env(name="RT", value=value)
+
+    tee_calls = [
+        c for c in runner.calls
+        if c["args"] == ["tee", "/etc/zshenv"]
+    ]
+    payload = tee_calls[0]["stdin"]
+
+    reader_runner = _MockCommandRunner()
+    reader_runner.results[("launchctl", "getenv", "RT")] = RunResult(
+        exit_code=0, stdout="\n", stderr="",
+    )
+    reader_runner.results[("cat", "/etc/zshenv")] = RunResult(
+        exit_code=0, stdout=payload, stderr="",
+    )
+    reader = MacosEnvironmentConfigurationManager(
+        runner=reader_runner,
+        config=MacosEnvironmentConfigurationManagerConfig(),
+    )
+    read_back = reader.get_system_env(name="RT")
+
+    testbase.assert_true(read_back is not None)
+    testbase.assert_equal(read_back.value, value)
+    return
+
+
+def test_set_system_env_rejects_invalid_name_without_running_anything():
+    """
+        MYT-012: a name that is not a shell identifier is refused
+        before any command is dispatched.
+    """
+    bad_names = ["FOO BAR", "FOO;id", "FOO\nexport X=1", "FOO\n", "1FOO", ""]
+    for bad_name in bad_names:
+        runner = _MockCommandRunner()
+        manager = MacosEnvironmentConfigurationManager(
+            runner=runner,
+            config=MacosEnvironmentConfigurationManagerConfig(),
+        )
+        result = manager.set_system_env(name=bad_name, value="v")
+
+        testbase.assert_equal(result.status, MacosEnvActionStatus.FAILED)
+        testbase.assert_equal(result.message, "invalid_env_name")
+        testbase.assert_equal(len(runner.calls), 0)
+    return
+
+
+def test_set_system_env_rejects_newline_in_value():
+    """
+        MYT-012: a line break in the value would start a new line in
+        zshenv; it is refused before any command is dispatched.
+    """
+    runner = _MockCommandRunner()
+    manager = MacosEnvironmentConfigurationManager(
+        runner=runner,
+        config=MacosEnvironmentConfigurationManagerConfig(),
+    )
+    result = manager.set_system_env(name="FOO", value="a\nrm -rf /")
+
+    testbase.assert_equal(result.status, MacosEnvActionStatus.FAILED)
+    testbase.assert_equal(result.message, "invalid_env_value")
+    testbase.assert_equal(len(runner.calls), 0)
+    return
+
+
+def test_set_user_env_rejects_invalid_name_without_running_anything():
+    """
+        MYT-012: the user-scope verb applies the same validation.
+    """
+    runner = _MockCommandRunner()
+    manager = MacosEnvironmentConfigurationManager(
+        runner=runner,
+        config=MacosEnvironmentConfigurationManagerConfig(),
+    )
+    result = manager.set_user_env(user="alice", name="A B", value="v")
+
+    testbase.assert_equal(result.status, MacosEnvActionStatus.FAILED)
+    testbase.assert_equal(result.message, "invalid_env_name")
+    testbase.assert_equal(result.scope, MacosEnvScope.USER)
+    testbase.assert_equal(len(runner.calls), 0)
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-191: zshenv is never rewritten from a failed read
+# ----------------------------------------------------------------------
+
+
+def test_system_env_verbs_fail_when_zshenv_cannot_be_read():
+    """
+        MYT-191: set_system_env / unset_system_env neither rewrite
+        ``/etc/zshenv`` nor touch the runtime when the file's current
+        content could not be read.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("launchctl", "getenv", "FOO")] = RunResult(
+        exit_code=0, stdout="\n", stderr="",
+    )
+    runner.results[("cat", "/etc/zshenv")] = RunResult(
+        exit_code=1, stdout="",
+        stderr="cat: /etc/zshenv: Permission denied",
+    )
+
+    manager = MacosEnvironmentConfigurationManager(
+        runner=runner,
+        config=MacosEnvironmentConfigurationManagerConfig(elevated=True),
+    )
+    set_result = manager.set_system_env(name="FOO", value="bar")
+    unset_result = manager.unset_system_env(name="FOO")
+
+    for result in [set_result, unset_result]:
+        testbase.assert_equal(result.status, MacosEnvActionStatus.FAILED)
+        testbase.assert_equal(result.command, ["cat", "/etc/zshenv"])
+        testbase.assert_true("Permission denied" in result.stderr)
+
+    changing_calls = [
+        c for c in runner.calls
+        if c["args"][:1] in (["tee"], ["rm"])
+        or c["args"][:2] in (
+            ["launchctl", "setenv"], ["launchctl", "unsetenv"],
+        )
+    ]
+    testbase.assert_equal(changing_calls, [])
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-191 (D38): the read that feeds a write uses the write's elevation
+# ----------------------------------------------------------------------
+
+def test_write_verbs_read_zshenv_with_the_write_elevation():
+    """
+        MYT-191: the ``cat`` of ``/etc/zshenv`` inside the system-scope
+        write verbs runs with ``config.elevated``; the user-scope
+        verbs, whose writes never elevate, read unelevated.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("launchctl", "getenv", "FOO")] = RunResult(
+        exit_code=0, stdout="\n", stderr="",
+    )
+    runner.results[("cat", "/etc/zshenv")] = RunResult(
+        exit_code=0, stdout="", stderr="",
+    )
+    manager = MacosEnvironmentConfigurationManager(
+        runner=runner,
+        config=MacosEnvironmentConfigurationManagerConfig(elevated=True),
+    )
+    manager.set_system_env(name="FOO", value="bar")
+    manager.unset_system_env(name="FOO")
+
+    cat_calls = [c for c in runner.calls if c["args"][0] == "cat"]
+    testbase.assert_equal(len(cat_calls), 2)
+    for call in cat_calls:
+        testbase.assert_equal(call["elevated"], True)
+    return
+
+
+def test_user_scope_writes_read_zshenv_unelevated():
+    """
+        MYT-191: set_user_env / unset_user_env write without elevation,
+        so their read of ``~<user>/.zshenv`` is unelevated too.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    runner.results[("id", "-u", "alice")] = RunResult(
+        exit_code=0, stdout="501\n", stderr="",
+    )
+    runner.results[("dscl", ".", "-read", "/Users/alice", "NFSHomeDirectory")] = (
+        RunResult(
+            exit_code=0,
+            stdout="NFSHomeDirectory: /Users/alice\n",
+            stderr="",
+        )
+    )
+    manager = MacosEnvironmentConfigurationManager(
+        runner=runner,
+        config=MacosEnvironmentConfigurationManagerConfig(elevated=True),
+    )
+    manager.set_user_env(user="alice", name="FOO", value="bar")
+    manager.unset_user_env(user="alice", name="FOO")
+
+    cat_calls = [c for c in runner.calls if c["args"][0] == "cat"]
+    testbase.assert_true(len(cat_calls) >= 1)
+    for call in cat_calls:
+        testbase.assert_equal(call["elevated"], False)
     return
