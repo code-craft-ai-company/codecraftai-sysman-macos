@@ -65,8 +65,10 @@
         ``ssh-keygen -lf`` output exactly.
 
     Elevation policy:
-        Write verbs honour ``config.elevated``.  Reads
-        (``get_sshd_setting``, ``list_sshd_settings``,
+        Write verbs honour ``config.elevated``, and so does the ``cat``
+        of the file a write verb rewrites (D38: another user's 0600
+        ``authorized_keys`` is readable to the elevated write).  Read
+        verbs (``get_sshd_setting``, ``list_sshd_settings``,
         ``list_match_blocks``, ``list_authorized_keys``) never
         elevate.
 """
@@ -83,6 +85,11 @@ from ccai.sysman.common.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+)
+
+from ccai.sysman.macos.writesafety import (
+    READ_FAILED_MESSAGE,
+    read_failure_means_missing,
 )
 
 
@@ -236,6 +243,34 @@ class MacosSshServerConfigurationManager(BaseFeatureManager):
     status_class = MacosSshActionStatus
     feature_name = "ssh-server-configuration"
 
+    def __init__(
+        self,
+        runner,
+        config: Optional[MacosSshServerConfigurationManagerConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every dispatch.
+            :param config: Manager configuration.  Defaults to a fresh
+                           :class:`MacosSshServerConfigurationManagerConfig`.
+                           A plain :class:`FeatureConfig` is accepted
+                           as well: its ``dry_run`` and ``elevated``
+                           flags are carried over to a typed config
+                           holding the feature defaults.
+        """
+        if config is None:
+            config = MacosSshServerConfigurationManagerConfig()
+        elif (
+            isinstance(config, FeatureConfig)
+            and not isinstance(config, MacosSshServerConfigurationManagerConfig)
+        ):
+            config = MacosSshServerConfigurationManagerConfig(
+                dry_run=config.dry_run,
+                elevated=config.elevated,
+            )
+
+        super().__init__(runner=runner, config=config)
+        return
+
     # ------------------------------------------------------------------
     # Read verbs — sshd_config
     # ------------------------------------------------------------------
@@ -335,7 +370,16 @@ class MacosSshServerConfigurationManager(BaseFeatureManager):
         path = self._typed_config().sshd_config_path
         write_command = [_TEE, path]
 
-        existing = self._read_file(path=path)
+        existing, read_failure = self._read_for_write(path=path)
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                run_result=read_failure,
+                keyword=keyword,
+                path=path,
+                user=None,
+            )
+            return failed
+
         existing_content = "" if existing is None else existing
         top_settings, match_blocks = _parse_sshd_config(
             content=existing_content,
@@ -393,7 +437,16 @@ class MacosSshServerConfigurationManager(BaseFeatureManager):
         path = self._typed_config().sshd_config_path
         write_command = [_TEE, path]
 
-        existing = self._read_file(path=path)
+        existing, read_failure = self._read_for_write(path=path)
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                run_result=read_failure,
+                keyword=keyword,
+                path=path,
+                user=None,
+            )
+            return failed
+
         if existing is None:
             skipped = self._build_result(
                 status=MacosSshActionStatus.SKIPPED,
@@ -458,7 +511,17 @@ class MacosSshServerConfigurationManager(BaseFeatureManager):
         path = self._typed_config().sshd_config_path
         write_command = [_TEE, path]
 
-        existing = self._read_file(path=path)
+        existing, read_failure = self._read_for_write(path=path)
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                run_result=read_failure,
+                keyword=None,
+                path=path,
+                user=None,
+            )
+            failed.detail = "match:{}".format(criteria)
+            return failed
+
         existing_content = "" if existing is None else existing
         top_settings, match_blocks = _parse_sshd_config(
             content=existing_content,
@@ -521,7 +584,17 @@ class MacosSshServerConfigurationManager(BaseFeatureManager):
         path = self._typed_config().sshd_config_path
         write_command = [_TEE, path]
 
-        existing = self._read_file(path=path)
+        existing, read_failure = self._read_for_write(path=path)
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                run_result=read_failure,
+                keyword=None,
+                path=path,
+                user=None,
+            )
+            failed.detail = "match:{}".format(criteria)
+            return failed
+
         if existing is None:
             skipped = self._build_result(
                 status=MacosSshActionStatus.SKIPPED,
@@ -682,7 +755,19 @@ class MacosSshServerConfigurationManager(BaseFeatureManager):
             failed.user = user
             return failed
 
-        existing = self._read_file(path=path)
+        # A failed read is not an empty file: writing the single new
+        # key over a file that could not be read would revoke every
+        # other key of the user.
+        existing, read_failure = self._read_for_write(path=path)
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                run_result=read_failure,
+                keyword=None,
+                path=path,
+                user=user,
+            )
+            return failed
+
         existing_content = "" if existing is None else existing
         existing_keys = _parse_authorized_keys(content=existing_content)
         for existing_entry in existing_keys:
@@ -739,7 +824,18 @@ class MacosSshServerConfigurationManager(BaseFeatureManager):
         path = self._authorized_keys_path(user=user)
         write_command = [_TEE, path]
 
-        existing = self._read_file(path=path)
+        # An unreadable file is not a missing file: reporting SKIPPED
+        # would make a key revocation silently do nothing.
+        existing, read_failure = self._read_for_write(path=path)
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                run_result=read_failure,
+                keyword=None,
+                path=path,
+                user=user,
+            )
+            return failed
+
         if existing is None:
             skipped = self._build_result(
                 status=MacosSshActionStatus.SKIPPED,
@@ -819,6 +915,78 @@ class MacosSshServerConfigurationManager(BaseFeatureManager):
             rtnval: Optional[str] = None
             return rtnval
         rtnval = run_result.stdout
+        return rtnval
+
+    def _read_for_write(self, *, path: str) -> tuple:
+        """
+            Read the file a write verb is about to rewrite.
+
+            Unlike :meth:`_read_file` this tells a missing file apart
+            from a read that failed for another reason (permission
+            denied, transport failure): only the former may be treated
+            as an empty starting point, because the verb writes the
+            whole file back.
+
+            The read feeds the write, so it runs with the write's
+            elevation (D38); read verbs never elevate.
+
+            :param path: The absolute path to read.
+
+            :returns: ``(content, failure)``.  ``content`` is the file
+                      text, or ``None`` when the file is missing.
+                      ``failure`` is the failed ``RunResult`` when the
+                      current content could not be determined, else
+                      ``None``.
+        """
+        command = [_CAT, path]
+        run_result = self._runner.run(
+            list(command), elevated=self._config.elevated,
+        )
+        if run_result.exit_code == 0:
+            rtnval = (run_result.stdout, None)
+            return rtnval
+        if read_failure_means_missing(run_result=run_result):
+            rtnval = (None, None)
+            return rtnval
+        rtnval = (None, run_result)
+        return rtnval
+
+    def _build_read_failure(
+        self,
+        *,
+        run_result,
+        keyword: Optional[str],
+        path: str,
+        user: Optional[str],
+    ) -> MacosSshActionResult:
+        """
+            Build the ``FAILED`` result for a write verb whose read of
+            the current file content failed.  Nothing is written.
+
+            :param run_result: The failed read's ``RunResult``.
+            :param keyword: ``sshd_config`` keyword targeted, or None.
+            :param path: The file that could not be read.
+            :param user: The authorized-keys user targeted, or None.
+
+            :returns: The :class:`MacosSshActionResult`.
+        """
+        if keyword is not None:
+            detail_text = keyword
+        else:
+            detail_text = path
+
+        rtnval = MacosSshActionResult(
+            status=MacosSshActionStatus.FAILED,
+            detail=detail_text,
+            exit_code=run_result.exit_code,
+            stdout=run_result.stdout,
+            stderr=run_result.stderr,
+            command=[_CAT, path],
+            keyword=keyword,
+            path=path,
+            user=user,
+            message=READ_FAILED_MESSAGE,
+        )
         return rtnval
 
     def _build_result(

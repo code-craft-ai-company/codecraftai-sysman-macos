@@ -1213,3 +1213,159 @@ def test_group_info_dataclass_round_trip():
     info = MacosGroupInfo(name="developers", gid=2001)
     testbase.assert_equal(info.members, [])
     return
+
+
+# ----------------------------------------------------------------------
+# MYT-485: steps after a rename address the record under its new name
+# ----------------------------------------------------------------------
+
+
+def test_modify_user_addresses_the_new_name_after_a_rename():
+    """
+        MYT-485: the rename is the first step, so the later ``dscl``
+        steps use ``/Users/<new name>`` and ``dseditgroup`` adds the
+        new name.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    _seed_user_record(
+        runner=runner, name="alice",
+        uid=501, gid=20,
+        home="/Users/alice", shell="/bin/zsh",
+        full_name="Alice",
+    )
+    _seed_account_unlocked(runner=runner, user="alice")
+    _seed_id_groups(runner=runner, user="alice", groups=["staff"])
+
+    manager = MacosUserGroupManager(
+        runner=runner, config=MacosUserGroupManagerConfig(),
+    )
+
+    changes = MacosUserChanges(
+        new_name="alice2",
+        shell="/bin/bash",
+        groups=["staff", "admin"],
+        append_groups=True,
+    )
+    result = manager.modify_user(name="alice", changes=changes)
+
+    testbase.assert_equal(result.status, MacosUserGroupActionStatus.SUCCESS)
+
+    change_calls = [
+        c["args"] for c in runner.calls
+        if c["args"][:3] == ["dscl", ".", "-change"]
+    ]
+    testbase.assert_equal(len(change_calls), 2)
+    testbase.assert_equal(
+        change_calls[0],
+        ["dscl", ".", "-change", "/Users/alice",
+         "RecordName", "alice", "alice2"],
+    )
+    testbase.assert_equal(
+        change_calls[1],
+        ["dscl", ".", "-change", "/Users/alice2",
+         "UserShell", "/bin/zsh", "/bin/bash"],
+    )
+
+    group_calls = [
+        c["args"] for c in runner.calls
+        if c["args"][:1] == ["dseditgroup"]
+    ]
+    testbase.assert_equal(
+        group_calls,
+        [["dseditgroup", "-o", "edit", "-a", "alice2", "-t", "user",
+          "admin"]],
+    )
+    return
+
+
+def test_modify_user_without_rename_keeps_the_current_name():
+    """
+        MYT-485: without a rename the group steps still use the
+        current login name.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    _seed_user_record(
+        runner=runner, name="alice",
+        home="/Users/alice", shell="/bin/zsh", full_name="Alice",
+    )
+    _seed_account_unlocked(runner=runner, user="alice")
+    _seed_id_groups(runner=runner, user="alice", groups=["staff"])
+
+    manager = MacosUserGroupManager(
+        runner=runner, config=MacosUserGroupManagerConfig(),
+    )
+
+    changes = MacosUserChanges(groups=["admin"], append_groups=True)
+    manager.modify_user(name="alice", changes=changes)
+
+    group_calls = [
+        c["args"] for c in runner.calls
+        if c["args"][:1] == ["dseditgroup"]
+    ]
+    testbase.assert_equal(
+        group_calls,
+        [["dseditgroup", "-o", "edit", "-a", "alice", "-t", "user",
+          "admin"]],
+    )
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-639: RecordName is multi-valued; the first value names the record
+# ----------------------------------------------------------------------
+
+
+def test_user_name_is_the_first_record_name_value():
+    """
+        MYT-639: aliases that follow the short name in ``RecordName``
+        are not part of the user's name.
+    """
+    materialised = _materialise_user_attributes(
+        attributes={
+            "RecordName": "alice com.apple.idms.appleid.prd.0123456789",
+            "UniqueID": "501",
+            "PrimaryGroupID": "20",
+        },
+        fallback_name="alice",
+    )
+    testbase.assert_equal(materialised["name"], "alice")
+
+    blank = _materialise_user_attributes(
+        attributes={"RecordName": "   "},
+        fallback_name="bob",
+    )
+    testbase.assert_equal(blank["name"], "bob")
+    return
+
+
+def test_get_group_name_is_the_first_record_name_value():
+    """
+        MYT-639: ``RecordName: admin BUILTIN\\Administrators`` yields
+        the group name ``admin``.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    output = (
+        "GroupMembership: root alice\n"
+        "PrimaryGroupID: 80\n"
+        "RecordName: admin BUILTIN\\Administrators\n"
+    )
+    runner.results[("dscl", ".", "-read", "/Groups/admin")] = RunResult(
+        exit_code=0, stdout=output, stderr="",
+    )
+
+    manager = MacosUserGroupManager(
+        runner=runner, config=MacosUserGroupManagerConfig(),
+    )
+
+    info = manager.get_group(name="admin")
+
+    testbase.assert_true(info is not None)
+    testbase.assert_equal(info.name, "admin")
+    testbase.assert_equal(info.gid, 80)
+    return

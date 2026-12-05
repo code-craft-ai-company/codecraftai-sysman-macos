@@ -90,6 +90,14 @@ _RENICE = "renice"
 _NOHUP = "nohup"
 _SH = "sh"
 
+# Shell redirections that detach a background process from the stdio of
+# the launching shell (and so from the pipes the runner captures).
+_DETACHED_STDIO = ">/dev/null 2>&1 </dev/null"
+
+# ``kill -0`` failure text for a process that exists but belongs to
+# another user (EPERM).  Such a process is still running.
+_KILL_NOT_PERMITTED_TOKEN = "not permitted"
+
 # BSD ``ps`` accepts the same column-list shape as Linux ``ps`` but the
 # ``%cpu`` / ``%mem`` column names differ from the Linux ``pcpu`` /
 # ``pmem`` aliases.
@@ -359,7 +367,10 @@ class MacosProcessManager(BaseFeatureManager):
         """
             Block until ``pid`` exits or ``timeout_seconds`` elapses.
 
-            Polls ``kill -0 <pid>`` at the configured cadence.
+            Polls ``kill -0 <pid>`` at the configured cadence.  A
+            probe that fails with "Operation not permitted" means the
+            process exists but belongs to another user, so the wait
+            continues; any other failure means the process is gone.
 
             :param pid: Target process ID.
             :param timeout_seconds: Maximum wait in wall-clock seconds.
@@ -376,10 +387,17 @@ class MacosProcessManager(BaseFeatureManager):
             )
 
             if probe_result.exit_code != 0:
-                rtnval = MacosProcessWaitResult(
-                    pid=pid, exit_code=None, timed_out=False,
+                probe_stderr = probe_result.stderr
+                if probe_stderr is None:
+                    probe_stderr = ""
+                still_running = (
+                    _KILL_NOT_PERMITTED_TOKEN in probe_stderr.lower()
                 )
-                return rtnval
+                if not still_running:
+                    rtnval = MacosProcessWaitResult(
+                        pid=pid, exit_code=None, timed_out=False,
+                    )
+                    return rtnval
 
             if timeout_seconds is not None:
                 elapsed = time.monotonic() - start_monotonic
@@ -508,14 +526,17 @@ class MacosProcessManager(BaseFeatureManager):
         """
             Spawn a new process described by ``spec``.
 
-            Implementation: ``nohup sh -c '<argv> &'`` is dispatched
-            through the runner so that the spawned process detaches
-            from the controlling terminal.  Pilot limitation: the
-            runner blocks until the wrapping shell returns.
+            Implementation: ``nohup sh -c '<argv> >/dev/null 2>&1
+            </dev/null &'`` is dispatched through the runner so that
+            the spawned process detaches from the controlling
+            terminal.  The background process gets ``/dev/null`` for
+            all three standard streams: if it inherited the runner's
+            capture pipes, the runner would not return before the
+            started program exits.
         """
         argv = [spec.executable] + list(spec.args)
         inner_line = _shell_escape_argv(argv=argv)
-        command_line = "{} &".format(inner_line)
+        command_line = "{} {} &".format(inner_line, _DETACHED_STDIO)
         command = [_NOHUP, _SH, "-c", command_line]
 
         if self._config.dry_run:

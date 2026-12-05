@@ -18,6 +18,8 @@ from ccai import testbase
 
 from ccai.interfaces.icommandrunner import RunResult
 
+from ccai.sysman.common.featurebase import FeatureConfig
+
 from ccai.sysman.macos.certificateissuance import (
     MacosCertIssuanceActionStatus,
     MacosCertIssuanceManagerConfig,
@@ -534,8 +536,10 @@ def test_list_certificates_returns_all():
 
 def test_export_certificate_writes_to_path():
     """
-        export_certificate dispatches security export to the requested
-        path.
+        MYT-284: export_certificate reads only the alias's certificate
+        (``security find-certificate -c <alias> -p <keychain>``) and
+        writes it to the requested path with ``tee``; ``security
+        export`` (which exports the whole keychain) is not used.
     """
     runner = _MockCommandRunner(
         default_result=RunResult(exit_code=0, stdout="", stderr=""),
@@ -558,27 +562,31 @@ def test_export_certificate_writes_to_path():
         if c["args"][0] == "security" and len(c["args"]) > 1
         and c["args"][1] == "export"
     ]
-    testbase.assert_equal(len(export_calls), 1)
-    testbase.assert_equal(export_calls[0]["args"][2], "-k")
-    testbase.assert_equal(
-        export_calls[0]["args"][3], "/Library/Keychains/System.keychain",
-    )
-    testbase.assert_equal(export_calls[0]["args"][4], "-t")
-    testbase.assert_equal(export_calls[0]["args"][5], "certs")
-    testbase.assert_equal(export_calls[0]["args"][6], "-f")
-    testbase.assert_equal(export_calls[0]["args"][7], "pemseq")
-    testbase.assert_equal(export_calls[0]["args"][8], "-o")
-    testbase.assert_equal(export_calls[0]["args"][9], "/tmp/web.pem")
-    testbase.assert_equal(export_calls[0]["elevated"], True)
+    testbase.assert_equal(export_calls, [])
+    find_calls = [
+        c for c in runner.calls
+        if c["args"] == [
+            "security", "find-certificate", "-c", "web", "-p",
+            "/Library/Keychains/System.keychain",
+        ]
+    ]
+    testbase.assert_equal(find_calls[-1]["elevated"], True)
+    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    testbase.assert_equal(len(tee_calls), 1)
+    testbase.assert_equal(tee_calls[0]["args"], ["tee", "/tmp/web.pem"])
+    testbase.assert_equal(tee_calls[0]["stdin"], _foo_pem())
+    testbase.assert_equal(tee_calls[0]["elevated"], True)
+    testbase.assert_equal(result.command, ["tee", "/tmp/web.pem"])
     return
 
 
 def test_export_with_private_key_uses_pem():
     """
-        export_certificate with include_private_key=True dispatches
-        security export -t identities -f pkcs12 (the macOS native
-        cert+key envelope; the corresponding "pem" form on
-        Linux/macOS).
+        MYT-284: export_certificate with include_private_key=True
+        builds a PKCS#12 bundle of the alias's stored certificate and
+        key with ``openssl pkcs12 -export ... -passout stdin``; it
+        does not use ``security export -t identities`` (every identity
+        of the keychain).
     """
     runner = _MockCommandRunner(
         default_result=RunResult(exit_code=0, stdout="", stderr=""),
@@ -593,6 +601,7 @@ def test_export_with_private_key_uses_pem():
     manager = MacosCertificateIssuanceManager(runner=runner, config=config)
     result = manager.export_certificate(
         alias="web", path="/tmp/web.p12", include_private_key=True,
+        passphrase="pw",
     )
 
     testbase.assert_equal(result.status, MacosCertIssuanceActionStatus.SUCCESS)
@@ -601,10 +610,23 @@ def test_export_with_private_key_uses_pem():
         if c["args"][0] == "security" and len(c["args"]) > 1
         and c["args"][1] == "export"
     ]
-    testbase.assert_equal(len(export_calls), 1)
-    testbase.assert_equal(export_calls[0]["args"][4], "-t")
-    testbase.assert_equal(export_calls[0]["args"][5], "identities")
-    testbase.assert_equal(export_calls[0]["args"][7], "pkcs12")
+    testbase.assert_equal(export_calls, [])
+    pkcs12_calls = [
+        c for c in runner.calls if c["args"][:2] == ["openssl", "pkcs12"]
+    ]
+    testbase.assert_equal(len(pkcs12_calls), 1)
+    testbase.assert_equal(
+        pkcs12_calls[0]["args"],
+        [
+            "openssl", "pkcs12", "-export",
+            "-in", "/etc/ccai/certs/web.pem",
+            "-inkey", "/etc/ccai/certs/web.key",
+            "-name", "web",
+            "-out", "/tmp/web.p12",
+            "-passout", "stdin",
+        ],
+    )
+    testbase.assert_equal(pkcs12_calls[0]["elevated"], True)
     return
 
 
@@ -619,9 +641,10 @@ def test_import_certificate_skipped_when_fingerprint_present():
     runner.results[("cat", "/tmp/web.pem")] = RunResult(
         exit_code=0, stdout=_foo_pem(), stderr="",
     )
+    # MYT-190: the keychain listing holds a certificate with that SHA-256
     runner.results[(
         "security", "find-certificate",
-        "-Z", _foo_fp(), "/Library/Keychains/System.keychain",
+        "-a", "-p", "/Library/Keychains/System.keychain",
     )] = RunResult(exit_code=0, stdout=_foo_pem(), stderr="")
 
     config = MacosCertIssuanceManagerConfig(elevated=True)
@@ -681,14 +704,12 @@ def test_passphrase_redacted_in_recorded_command():
     if result.command is not None:
         for token in result.command:
             testbase.assert_equal("super-secret" in token, False)
-    # The stdin path is the carrier.
-    export_calls = [
-        c for c in runner.calls
-        if c["args"][0] == "security" and len(c["args"]) > 1
-        and c["args"][1] == "export"
+    # The stdin path is the carrier (MYT-284: openssl -passout stdin).
+    pkcs12_calls = [
+        c for c in runner.calls if c["args"][:2] == ["openssl", "pkcs12"]
     ]
-    testbase.assert_equal(len(export_calls), 1)
-    testbase.assert_equal(export_calls[0]["stdin"], "super-secret")
+    testbase.assert_equal(len(pkcs12_calls), 1)
+    testbase.assert_equal(pkcs12_calls[0]["stdin"], "super-secret\n")
     return
 
 
@@ -789,4 +810,270 @@ def test_query_error_exception_is_constructible():
     rendered = str(err)
     testbase.assert_equal("list_certificates" in rendered, True)
     testbase.assert_equal("parser failed" in rendered, True)
+    return
+
+
+
+# ----------------------------------------------------------------------
+# MYT-484: the manager is usable with the default (omitted) config
+# ----------------------------------------------------------------------
+
+
+def test_default_config_is_the_typed_config():
+    """
+        MYT-484: constructing the manager without a config yields the
+        typed config, so feature-specific fields can be read.
+    """
+    manager = MacosCertificateIssuanceManager(runner=_MockCommandRunner())
+
+    testbase.assert_true(isinstance(manager.config, MacosCertIssuanceManagerConfig))
+    testbase.assert_equal(
+        manager.config.security_cli, MacosCertIssuanceManagerConfig().security_cli,
+    )
+    testbase.assert_equal(manager.config.dry_run, False)
+    testbase.assert_equal(manager.config.elevated, False)
+    return
+
+
+def test_plain_feature_config_is_promoted_to_the_typed_config():
+    """
+        MYT-484: a base ``FeatureConfig`` keeps its ``dry_run`` /
+        ``elevated`` flags and gains the feature defaults.
+    """
+    manager = MacosCertificateIssuanceManager(
+        runner=_MockCommandRunner(),
+        config=FeatureConfig(dry_run=True, elevated=True),
+    )
+
+    testbase.assert_true(isinstance(manager.config, MacosCertIssuanceManagerConfig))
+    testbase.assert_equal(manager.config.dry_run, True)
+    testbase.assert_equal(manager.config.elevated, True)
+    testbase.assert_equal(
+        manager.config.security_cli, MacosCertIssuanceManagerConfig().security_cli,
+    )
+    return
+
+
+def test_typed_config_is_kept_as_given():
+    """
+        MYT-484: a typed config passed by the caller is used as is.
+    """
+    config = MacosCertIssuanceManagerConfig(elevated=True)
+    manager = MacosCertificateIssuanceManager(runner=_MockCommandRunner(), config=config)
+
+    testbase.assert_true(manager.config is config)
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-874: EC keys are requested by curve name, not as ``ec:<bits>``
+# ----------------------------------------------------------------------
+
+
+def test_request_certificate_ec_key_uses_curve_option():
+    """
+        MYT-874: an EC request uses ``-newkey ec -pkeyopt
+        ec_paramgen_curve:<curve>``; ``ec:256`` would name a parameter
+        file.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    _seed_find_certificate(runner=runner, alias="web", pem=None)
+
+    config = MacosCertIssuanceManagerConfig(elevated=True)
+    manager = MacosCertificateIssuanceManager(runner=runner, config=config)
+    spec = MacosCertificateRequestSpec(
+        alias="web",
+        common_name="example.com",
+        key_algorithm="EC",
+        key_length=256,
+        is_self_signed=True,
+    )
+    manager.request_certificate(spec=spec)
+
+    req_calls = [
+        c["args"] for c in runner.calls
+        if c["args"][:2] == ["openssl", "req"]
+    ]
+    testbase.assert_equal(len(req_calls), 1)
+    testbase.assert_equal(
+        req_calls[0][2:7],
+        ["-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1",
+         "-nodes"],
+    )
+    testbase.assert_true("ec:256" not in req_calls[0])
+    return
+
+
+def test_request_certificate_ec_key_rejects_unknown_length():
+    """
+        MYT-874: an EC key length with no matching curve fails before
+        openssl is run.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    _seed_find_certificate(runner=runner, alias="web", pem=None)
+
+    config = MacosCertIssuanceManagerConfig(elevated=True)
+    manager = MacosCertificateIssuanceManager(runner=runner, config=config)
+    spec = MacosCertificateRequestSpec(
+        alias="web",
+        common_name="example.com",
+        key_algorithm="EC",
+        key_length=2048,
+        is_self_signed=True,
+    )
+    result = manager.request_certificate(spec=spec)
+
+    testbase.assert_equal(result.status, MacosCertIssuanceActionStatus.FAILED)
+    testbase.assert_equal(result.detail, "unsupported_ec_key_length")
+    openssl_calls = [c for c in runner.calls if c["args"][0] == "openssl"]
+    testbase.assert_equal(openssl_calls, [])
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-190 (D38): import's presence probe lists the keychain
+# ----------------------------------------------------------------------
+
+
+def test_import_certificate_probe_matches_sha256_in_the_listing():
+    """
+        MYT-190: the import probe is ``security find-certificate -a -p
+        <keychain>`` run with the write's elevation (D38); a listing
+        that holds only other certificates does not skip the import.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    runner.results[("cat", "/tmp/web.pem")] = RunResult(
+        exit_code=0, stdout=_foo_pem(), stderr="",
+    )
+    runner.results[(
+        "security", "find-certificate",
+        "-a", "-p", "/Library/Keychains/System.keychain",
+    )] = RunResult(exit_code=0, stdout=_bar_pem(), stderr="")
+
+    config = MacosCertIssuanceManagerConfig(elevated=True)
+    manager = MacosCertificateIssuanceManager(runner=runner, config=config)
+    result = manager.import_certificate(path="/tmp/web.pem", alias="web")
+
+    testbase.assert_equal(result.status, MacosCertIssuanceActionStatus.SUCCESS)
+    probe_calls = [
+        c for c in runner.calls
+        if c["args"][:2] == ["security", "find-certificate"]
+    ]
+    testbase.assert_equal(len(probe_calls), 1)
+    testbase.assert_equal(probe_calls[0]["elevated"], True)
+    for call in runner.calls:
+        testbase.assert_true("-Z" not in call["args"])
+    import_calls = [
+        c for c in runner.calls if c["args"][:2] == ["security", "import"]
+    ]
+    testbase.assert_equal(len(import_calls), 1)
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-284 (D38): per-alias export
+# ----------------------------------------------------------------------
+
+
+def test_export_with_private_key_requires_a_passphrase():
+    """
+        MYT-284: a PKCS#12 export without a passphrase is refused
+        before anything runs (``-passout stdin`` needs one).
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    _seed_find_certificate(runner=runner, alias="web", pem=_foo_pem())
+    _seed_openssl_text(
+        runner=runner, pem=_foo_pem(),
+        not_after=_far_future_not_after(),
+    )
+    manager = MacosCertificateIssuanceManager(
+        runner=runner, config=MacosCertIssuanceManagerConfig(elevated=True),
+    )
+    result = manager.export_certificate(
+        alias="web", path="/tmp/web.p12", include_private_key=True,
+    )
+
+    testbase.assert_equal(result.status, MacosCertIssuanceActionStatus.FAILED)
+    testbase.assert_equal(
+        result.detail, "a passphrase is required to export the private key",
+    )
+    writes = [
+        c for c in runner.calls
+        if c["args"][0] == "tee" or c["args"][:2] == ["openssl", "pkcs12"]
+    ]
+    testbase.assert_equal(writes, [])
+    return
+
+
+def test_export_certificate_writes_only_the_alias_certificate():
+    """
+        MYT-284: when the keychain holds several certificates only the
+        first PEM block of the alias lookup is written.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    _seed_find_certificate(runner=runner, alias="web", pem=_foo_pem())
+    _seed_openssl_text(
+        runner=runner, pem=_foo_pem(),
+        not_after=_far_future_not_after(),
+    )
+    runner.results[(
+        "security", "find-certificate", "-a", "-p",
+        "/Library/Keychains/System.keychain",
+    )] = RunResult(exit_code=0, stdout=_foo_pem() + _bar_pem(), stderr="")
+    manager = MacosCertificateIssuanceManager(
+        runner=runner, config=MacosCertIssuanceManagerConfig(elevated=False),
+    )
+    result = manager.export_certificate(alias="web", path="/tmp/web.pem")
+
+    testbase.assert_equal(result.status, MacosCertIssuanceActionStatus.SUCCESS)
+    tee_calls = [c for c in runner.calls if c["args"][0] == "tee"]
+    testbase.assert_equal(tee_calls[0]["stdin"], _foo_pem())
+    testbase.assert_true(_bar_pem() not in tee_calls[0]["stdin"])
+    for call in runner.calls:
+        testbase.assert_true(call["args"][:2] != ["security", "export"])
+    return
+
+
+def test_export_dry_run_reports_the_planned_command():
+    """
+        MYT-284: a dry run reports the tee / openssl pkcs12 argv and
+        writes nothing.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    _seed_find_certificate(runner=runner, alias="web", pem=_foo_pem())
+    _seed_openssl_text(
+        runner=runner, pem=_foo_pem(),
+        not_after=_far_future_not_after(),
+    )
+    manager = MacosCertificateIssuanceManager(
+        runner=runner,
+        config=MacosCertIssuanceManagerConfig(dry_run=True, elevated=True),
+    )
+    result = manager.export_certificate(alias="web", path="/tmp/web.pem")
+    testbase.assert_equal(result.status, MacosCertIssuanceActionStatus.DRY_RUN)
+    testbase.assert_equal(result.command, ["tee", "/tmp/web.pem"])
+
+    result = manager.export_certificate(
+        alias="web", path="/tmp/web.p12",
+        include_private_key=True, passphrase="pw",
+    )
+    testbase.assert_equal(result.status, MacosCertIssuanceActionStatus.DRY_RUN)
+    testbase.assert_equal(result.command[:3], ["openssl", "pkcs12", "-export"])
+    writes = [
+        c for c in runner.calls
+        if c["args"][0] == "tee" or c["args"][:2] == ["openssl", "pkcs12"]
+    ]
+    testbase.assert_equal(writes, [])
     return

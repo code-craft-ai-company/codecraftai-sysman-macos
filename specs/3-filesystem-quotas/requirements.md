@@ -6,7 +6,7 @@ The filesystem-quotas feature provides the
 `codecraftai-sysman-macos` package with the ability to manage disk
 quotas on macOS systems for the legacy HFS+ filesystem family
 through the BSD-flavoured `quota` tooling: `quotacheck`,
-`quotaon`, `quotaoff`, `setquota`, `quota`, and `repquota`. It
+`quotaon`, `quotaoff`, `edquota`, `quota`, and `repquota`. It
 covers per-user and per-group block / inode quotas with
 idempotent enable / disable / set semantics and read-only query
 verbs for current usage and limits.
@@ -82,7 +82,7 @@ result rather than a confusing kernel error.
 
 **User Story:** As a maintenance coordinator, I want to enable
 quota enforcement on an HFS+ mountpoint, so that subsequent
-`setquota` calls take effect.
+quota limits take effect.
 
 #### Acceptance Criteria
 
@@ -90,9 +90,9 @@ quota enforcement on an HFS+ mountpoint, so that subsequent
    THE SYSTEM SHALL invoke `quotacheck -ug <mountpoint>` to
    (re)build the on-disk accounting database, then `quotaon -ug
    <mountpoint>` to begin enforcement.
-2. WHEN `quotaon -p <mountpoint>` already reports both user and
-   group quotas as ON THE SYSTEM SHALL return `SKIPPED` without
-   dispatching either command.
+2. WHEN the status probe (`test -f <mountpoint>/.quota.ops.user` / `.quota.ops.group` (quotaon(8): quotas apply to a filesystem whose root holds these files; macOS quotaon has no `-p`, MYT-633)) reports both user and group quotas
+   as active THE SYSTEM SHALL return `SKIPPED` without dispatching
+   either command.
 3. WHEN `config.dry_run=True` THE SYSTEM SHALL NOT invoke any
    runner command and SHALL return
    `MacosQuotaActionResult(status=DRY_RUN)` with the would-have-
@@ -117,9 +117,9 @@ quota enforcement on an HFS+ mountpoint without remounting.
 
 1. WHEN the coordinator disables quotas THE SYSTEM SHALL invoke
    `quotaoff -ug <mountpoint>`.
-2. WHEN `quotaon -p <mountpoint>` already reports both user and
-   group quotas as OFF THE SYSTEM SHALL return `SKIPPED` without
-   dispatching `quotaoff`.
+2. WHEN the status probe reports both user and group quotas as
+   inactive THE SYSTEM SHALL return `SKIPPED` without dispatching
+   `quotaoff`.
 3. WHEN `config.dry_run=True` THE SYSTEM SHALL NOT invoke
    `quotaoff` and SHALL return `DRY_RUN`.
 4. WHEN `config.elevated=True` THE SYSTEM SHALL pass
@@ -139,21 +139,26 @@ mountpoint.
 #### Acceptance Criteria
 
 1. WHEN the coordinator sets a user quota on a quota-aware
-   mountpoint THE SYSTEM SHALL invoke `setquota -u <user>
-   <soft_kb> <hard_kb> 0 0 <mountpoint>` where the inode
-   arguments are zero (no inode enforcement) and the block
-   limits are in 1-KiB blocks.
+   mountpoint THE SYSTEM SHALL write
+   the limits through edquota(8) (macOS has no `setquota`, MYT-633):
+   `mktemp -d /tmp/ccai-edquota.XXXXXXXX` (0700), `tee
+   <dir>/editor` with a /bin/sh script, `chmod 700 <dir>/editor`,
+   `env EDITOR=<dir>/editor edquota -u <user>`, then `rm -rf <dir>`
+   (also on failure).  The script sets `limits (soft = <soft_kb>,
+   hard = <hard_kb>)` on the `<mountpoint>: ` block line of the file
+   edquota passes to `$EDITOR`; block limits are in 1-KiB blocks and
+   the inode limits are left unchanged.
 2. WHEN `quota -u <user>` already reports the requested
    `<soft_kb>` and `<hard_kb>` for `<mountpoint>` THE SYSTEM
-   SHALL return `SKIPPED` without dispatching `setquota`.
+   SHALL return `SKIPPED` without dispatching `edquota`.
 3. WHEN the mountpoint is APFS THE SYSTEM SHALL return `FAILED`
    with `detail="apfs_no_quota_support"` and shall NOT invoke
-   `setquota`.
+   `edquota`.
 4. WHEN `config.dry_run=True` THE SYSTEM SHALL NOT invoke
-   `setquota` and SHALL return `DRY_RUN`.
+   `edquota` and SHALL return `DRY_RUN`.
 5. WHEN `config.elevated=True` THE SYSTEM SHALL pass
    `elevated=True` to the runner.
-6. WHEN `setquota` exits non-zero THE SYSTEM SHALL return
+6. WHEN `edquota` (or a preparatory step) exits non-zero THE SYSTEM SHALL return
    `FAILED` with the captured exit code, stdout, stderr, and
    argv.
 
@@ -167,17 +172,24 @@ soft / hard block limits for a group on an HFS+ mountpoint.
 #### Acceptance Criteria
 
 1. WHEN the coordinator sets a group quota on a quota-aware
-   mountpoint THE SYSTEM SHALL invoke `setquota -g <group>
-   <soft_kb> <hard_kb> 0 0 <mountpoint>`.
+   mountpoint THE SYSTEM SHALL write
+   the limits through edquota(8) (macOS has no `setquota`, MYT-633):
+   `mktemp -d /tmp/ccai-edquota.XXXXXXXX` (0700), `tee
+   <dir>/editor` with a /bin/sh script, `chmod 700 <dir>/editor`,
+   `env EDITOR=<dir>/editor edquota -g <group>`, then `rm -rf <dir>`
+   (also on failure).  The script sets `limits (soft = <soft_kb>,
+   hard = <hard_kb>)` on the `<mountpoint>: ` block line of the file
+   edquota passes to `$EDITOR`; block limits are in 1-KiB blocks and
+   the inode limits are left unchanged.
 2. WHEN `quota -g <group>` already reports the requested
    limits THE SYSTEM SHALL return `SKIPPED`.
 3. WHEN the mountpoint is APFS THE SYSTEM SHALL return `FAILED`
    with `detail="apfs_no_quota_support"`.
 4. WHEN `config.dry_run=True` THE SYSTEM SHALL NOT invoke
-   `setquota` and SHALL return `DRY_RUN`.
+   `edquota` and SHALL return `DRY_RUN`.
 5. WHEN `config.elevated=True` THE SYSTEM SHALL pass
    `elevated=True` to the runner.
-6. WHEN `setquota` exits non-zero THE SYSTEM SHALL return
+6. WHEN `edquota` (or a preparatory step) exits non-zero THE SYSTEM SHALL return
    `FAILED` with the captured exit code, stdout, stderr, and
    argv.
 
@@ -252,17 +264,15 @@ whether quota enforcement is currently active on a mountpoint.
 #### Acceptance Criteria
 
 1. WHEN the coordinator queries the enforcement status on a
-   quota-aware mountpoint THE SYSTEM SHALL invoke `quotaon -p
-   <mountpoint>` (without elevation) and parse the output into a
-   `MacosQuotaStatus`.
+   quota-aware mountpoint THE SYSTEM SHALL probe
+   `test -f <mountpoint>/.quota.ops.user` / `.quota.ops.group` (quotaon(8): quotas apply to a filesystem whose root holds these files; macOS quotaon has no `-p`, MYT-633) without elevation; exit 0 = active, 1 = inactive.
 2. WHEN the mountpoint is APFS THE SYSTEM SHALL return
    `MacosQuotaStatus(enabled=False, enforcing=False,
    user_quotas_active=False, group_quotas_active=False,
-   filesystem_type="apfs")` without invoking `quotaon`.
-3. WHEN `quotaon -p` reports both user and group quotas as
-   "off" THE SYSTEM SHALL return
+   filesystem_type="apfs")` without probing.
+3. WHEN neither file exists THE SYSTEM SHALL return
    `MacosQuotaStatus(enabled=False, enforcing=False, ...)`.
-4. WHEN `quotaon -p` exits with a non-zero status THE SYSTEM
+4. WHEN a `test` probe exits with a status above 1 THE SYSTEM
    SHALL raise `MacosQuotaQueryError`.
 
 ---

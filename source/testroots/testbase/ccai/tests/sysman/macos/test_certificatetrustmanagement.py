@@ -17,6 +17,8 @@ from ccai import testbase
 
 from ccai.interfaces.icommandrunner import RunResult
 
+from ccai.sysman.common.featurebase import FeatureConfig
+
 from ccai.sysman.macos.certificatetrustmanagement import (
     MacosCertificateTrustManager,
     MacosCertTrustActionStatus,
@@ -180,9 +182,10 @@ def test_add_trusted_cert_invokes_security():
         "cat", "/tmp/foo.pem",
     )] = RunResult(exit_code=0, stdout=_foo_pem(), stderr="")
     # Existence probe -> not present
+    # MYT-190: keychain listing without the certificate -> not present
     runner.results[(
-        "security", "find-certificate", "-Z", _foo_fp(), _SYSTEM_KEYCHAIN,
-    )] = RunResult(exit_code=1, stdout="", stderr="")
+        "security", "find-certificate", "-a", "-p", _SYSTEM_KEYCHAIN,
+    )] = RunResult(exit_code=0, stdout=_bar_pem(), stderr="")
 
     manager = MacosCertificateTrustManager(
         runner=runner,
@@ -222,9 +225,10 @@ def test_add_trusted_cert_skipped_when_fingerprint_present():
         "cat", "/tmp/foo.pem",
     )] = RunResult(exit_code=0, stdout=_foo_pem(), stderr="")
     # find-certificate probe -> present (exit 0)
+    # MYT-190: keychain listing holding the certificate -> present
     runner.results[(
-        "security", "find-certificate", "-Z", _foo_fp(), _SYSTEM_KEYCHAIN,
-    )] = RunResult(exit_code=0, stdout=_foo_pem(), stderr="")
+        "security", "find-certificate", "-a", "-p", _SYSTEM_KEYCHAIN,
+    )] = RunResult(exit_code=0, stdout=_bar_pem() + _foo_pem(), stderr="")
 
     manager = MacosCertificateTrustManager(
         runner=runner,
@@ -256,9 +260,10 @@ def test_add_trusted_cert_dry_run_short_circuits():
     runner.results[(
         "cat", "/tmp/foo.pem",
     )] = RunResult(exit_code=0, stdout=_foo_pem(), stderr="")
+    # MYT-190: keychain listing without the certificate -> not present
     runner.results[(
-        "security", "find-certificate", "-Z", _foo_fp(), _SYSTEM_KEYCHAIN,
-    )] = RunResult(exit_code=1, stdout="", stderr="")
+        "security", "find-certificate", "-a", "-p", _SYSTEM_KEYCHAIN,
+    )] = RunResult(exit_code=0, stdout=_bar_pem(), stderr="")
 
     manager = MacosCertificateTrustManager(
         runner=runner,
@@ -318,9 +323,10 @@ def test_remove_trusted_cert_invokes_security():
     runner = _MockCommandRunner(
         default_result=RunResult(exit_code=0, stdout="", stderr=""),
     )
+    # MYT-190: keychain listing holding the certificate -> present
     runner.results[(
-        "security", "find-certificate", "-Z", _foo_fp(), _SYSTEM_KEYCHAIN,
-    )] = RunResult(exit_code=0, stdout=_foo_pem(), stderr="")
+        "security", "find-certificate", "-a", "-p", _SYSTEM_KEYCHAIN,
+    )] = RunResult(exit_code=0, stdout=_bar_pem() + _foo_pem(), stderr="")
 
     manager = MacosCertificateTrustManager(
         runner=runner,
@@ -354,6 +360,10 @@ def test_remove_trusted_cert_skipped_when_absent():
     runner = _MockCommandRunner(
         default_result=RunResult(exit_code=1, stdout="", stderr=""),
     )
+    # MYT-190: a keychain listing without the certificate means absent
+    runner.results[(
+        "security", "find-certificate", "-a", "-p", _SYSTEM_KEYCHAIN,
+    )] = RunResult(exit_code=0, stdout=_bar_pem(), stderr="")
 
     manager = MacosCertificateTrustManager(
         runner=runner, config=MacosCertTrustManagerConfig(),
@@ -417,10 +427,10 @@ def test_get_cert_details_returns_full_info():
     runner = _MockCommandRunner(
         default_result=RunResult(exit_code=1, stdout="", stderr=""),
     )
+    # MYT-190: the certificate is picked out of the listing by SHA-256
     runner.results[(
-        "security", "find-certificate", "-Z", _foo_fp(),
-        "-p", _SYSTEM_KEYCHAIN,
-    )] = RunResult(exit_code=0, stdout=_foo_pem(), stderr="")
+        "security", "find-certificate", "-a", "-p", _SYSTEM_KEYCHAIN,
+    )] = RunResult(exit_code=0, stdout=_bar_pem() + _foo_pem(), stderr="")
     _seed_openssl_text(runner=runner, pem_stdin=_foo_pem())
 
     manager = MacosCertificateTrustManager(
@@ -526,9 +536,10 @@ def test_writes_pass_elevated_true_for_system_store():
     runner.results[(
         "cat", "/tmp/foo.pem",
     )] = RunResult(exit_code=0, stdout=_foo_pem(), stderr="")
+    # MYT-190: keychain listing without the certificate -> not present
     runner.results[(
-        "security", "find-certificate", "-Z", _foo_fp(), _SYSTEM_KEYCHAIN,
-    )] = RunResult(exit_code=1, stdout="", stderr="")
+        "security", "find-certificate", "-a", "-p", _SYSTEM_KEYCHAIN,
+    )] = RunResult(exit_code=0, stdout=_bar_pem(), stderr="")
 
     manager = MacosCertificateTrustManager(
         runner=runner,
@@ -558,9 +569,10 @@ def test_user_store_writes_do_not_elevate():
     runner.results[(
         "cat", "/tmp/foo.pem",
     )] = RunResult(exit_code=0, stdout=_foo_pem(), stderr="")
+    # MYT-190: keychain listing without the certificate -> not present
     runner.results[(
-        "security", "find-certificate", "-Z", _foo_fp(), _USER_KEYCHAIN,
-    )] = RunResult(exit_code=1, stdout="", stderr="")
+        "security", "find-certificate", "-a", "-p", _USER_KEYCHAIN,
+    )] = RunResult(exit_code=0, stdout=_bar_pem(), stderr="")
 
     manager = MacosCertificateTrustManager(
         runner=runner,
@@ -614,9 +626,10 @@ def test_failed_command_surfaces_stderr():
     runner.results[(
         "cat", "/tmp/foo.pem",
     )] = RunResult(exit_code=0, stdout=_foo_pem(), stderr="")
+    # MYT-190: keychain listing without the certificate -> not present
     runner.results[(
-        "security", "find-certificate", "-Z", _foo_fp(), _SYSTEM_KEYCHAIN,
-    )] = RunResult(exit_code=1, stdout="", stderr="")
+        "security", "find-certificate", "-a", "-p", _SYSTEM_KEYCHAIN,
+    )] = RunResult(exit_code=0, stdout=_bar_pem(), stderr="")
     runner.results[(
         "security", "add-trusted-cert", "-d", "-r", "trustRoot",
         "-k", _SYSTEM_KEYCHAIN, "/tmp/foo.pem",
@@ -635,4 +648,216 @@ def test_failed_command_surfaces_stderr():
     testbase.assert_equal(result.status, MacosCertTrustActionStatus.FAILED)
     testbase.assert_equal(result.exit_code, 1)
     testbase.assert_equal(result.stderr, "user authentication failed")
+    return
+
+
+
+# ----------------------------------------------------------------------
+# MYT-484: the manager is usable with the default (omitted) config
+# ----------------------------------------------------------------------
+
+
+def test_default_config_is_the_typed_config():
+    """
+        MYT-484: constructing the manager without a config yields the
+        typed config, so feature-specific fields can be read.
+    """
+    manager = MacosCertificateTrustManager(runner=_MockCommandRunner())
+
+    testbase.assert_true(isinstance(manager.config, MacosCertTrustManagerConfig))
+    testbase.assert_equal(
+        manager.config.default_store, MacosCertTrustManagerConfig().default_store,
+    )
+    testbase.assert_equal(manager.config.dry_run, False)
+    testbase.assert_equal(manager.config.elevated, False)
+    return
+
+
+def test_plain_feature_config_is_promoted_to_the_typed_config():
+    """
+        MYT-484: a base ``FeatureConfig`` keeps its ``dry_run`` /
+        ``elevated`` flags and gains the feature defaults.
+    """
+    manager = MacosCertificateTrustManager(
+        runner=_MockCommandRunner(),
+        config=FeatureConfig(dry_run=True, elevated=True),
+    )
+
+    testbase.assert_true(isinstance(manager.config, MacosCertTrustManagerConfig))
+    testbase.assert_equal(manager.config.dry_run, True)
+    testbase.assert_equal(manager.config.elevated, True)
+    testbase.assert_equal(
+        manager.config.default_store, MacosCertTrustManagerConfig().default_store,
+    )
+    return
+
+
+def test_typed_config_is_kept_as_given():
+    """
+        MYT-484: a typed config passed by the caller is used as is.
+    """
+    config = MacosCertTrustManagerConfig(elevated=True)
+    manager = MacosCertificateTrustManager(runner=_MockCommandRunner(), config=config)
+
+    testbase.assert_true(manager.config is config)
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-190 (D38): presence is decided from a keychain listing by SHA-256
+# ----------------------------------------------------------------------
+
+
+def test_presence_probe_lists_the_keychain_and_matches_sha256():
+    """
+        MYT-190: the probe is ``security find-certificate -a -p
+        <keychain>`` (``-Z`` takes no value in security(1)); only a
+        listed certificate whose SHA-256 equals the requested
+        fingerprint counts as present.  The probe runs with the
+        write's elevation (D38).
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    runner.results[(
+        "security", "find-certificate", "-a", "-p", _SYSTEM_KEYCHAIN,
+    )] = RunResult(exit_code=0, stdout=_bar_pem(), stderr="")
+
+    manager = MacosCertificateTrustManager(
+        runner=runner, config=MacosCertTrustManagerConfig(elevated=True),
+    )
+    result = manager.remove_trusted_cert(
+        store="system-ca", fingerprint=_foo_fp(),
+    )
+
+    testbase.assert_equal(result.status, MacosCertTrustActionStatus.SKIPPED)
+    probe_calls = [
+        c for c in runner.calls
+        if c["args"][:2] == ["security", "find-certificate"]
+    ]
+    testbase.assert_equal(len(probe_calls), 1)
+    testbase.assert_equal(
+        probe_calls[0]["args"],
+        ["security", "find-certificate", "-a", "-p", _SYSTEM_KEYCHAIN],
+    )
+    testbase.assert_equal(probe_calls[0]["elevated"], True)
+    for call in runner.calls:
+        testbase.assert_true("-Z" not in call["args"])
+    return
+
+
+def test_remove_with_colonised_fingerprint_deletes_the_listed_cert():
+    """
+        MYT-190: a colonised lower-case fingerprint is normalised and
+        matched against the listing; ``delete-certificate -Z`` gets
+        the SHA-256 (documented as accepted by security(1)).
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    runner.results[(
+        "security", "find-certificate", "-a", "-p", _USER_KEYCHAIN,
+    )] = RunResult(exit_code=0, stdout=_foo_pem(), stderr="")
+    colonised = ":".join(
+        _foo_fp()[index:index + 2].lower()
+        for index in range(0, len(_foo_fp()), 2)
+    )
+
+    manager = MacosCertificateTrustManager(
+        runner=runner, config=MacosCertTrustManagerConfig(elevated=True),
+    )
+    result = manager.remove_trusted_cert(
+        store="user-ca", fingerprint=colonised,
+    )
+
+    testbase.assert_equal(result.status, MacosCertTrustActionStatus.SUCCESS)
+    testbase.assert_equal(
+        result.command,
+        ["security", "delete-certificate", "-Z", _foo_fp(), _USER_KEYCHAIN],
+    )
+    probe_calls = [
+        c for c in runner.calls
+        if c["args"][:2] == ["security", "find-certificate"]
+    ]
+    testbase.assert_equal(probe_calls[0]["elevated"], False)
+    return
+
+
+def test_remove_runs_delete_when_the_listing_fails():
+    """
+        MYT-190: a listing that fails for a reason other than "could
+        not be found" leaves presence unknown, so remove does not
+        report SKIPPED; delete-certificate runs and reports itself.
+        An empty keychain ("could not be found") is absent.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    runner.results[(
+        "security", "find-certificate", "-a", "-p", _SYSTEM_KEYCHAIN,
+    )] = RunResult(
+        exit_code=51, stdout="",
+        stderr="security: SecKeychainSearchCopyNext: User interaction is not allowed.",
+    )
+    manager = MacosCertificateTrustManager(
+        runner=runner, config=MacosCertTrustManagerConfig(elevated=True),
+    )
+    result = manager.remove_trusted_cert(
+        store="system-ca", fingerprint=_foo_fp(),
+    )
+    testbase.assert_equal(result.status, MacosCertTrustActionStatus.SUCCESS)
+    testbase.assert_equal(result.command[:2], ["security", "delete-certificate"])
+
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    runner.results[(
+        "security", "find-certificate", "-a", "-p", _SYSTEM_KEYCHAIN,
+    )] = RunResult(
+        exit_code=44, stdout="",
+        stderr=(
+            "security: SecKeychainSearchCopyNext: The specified item "
+            "could not be found in the keychain."
+        ),
+    )
+    manager = MacosCertificateTrustManager(
+        runner=runner, config=MacosCertTrustManagerConfig(elevated=True),
+    )
+    result = manager.remove_trusted_cert(
+        store="system-ca", fingerprint=_foo_fp(),
+    )
+    testbase.assert_equal(result.status, MacosCertTrustActionStatus.SKIPPED)
+    return
+
+
+def test_get_cert_details_never_elevates_and_matches_by_sha256():
+    """
+        MYT-190: get_cert_details (a read verb) lists each keychain
+        unelevated and returns the certificate whose SHA-256 matches,
+        not the first one listed.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=1, stdout="", stderr=""),
+    )
+    runner.results[(
+        "security", "find-certificate", "-a", "-p", _SYSTEM_KEYCHAIN,
+    )] = RunResult(exit_code=0, stdout=_foo_pem(), stderr="")
+    _seed_openssl_text(runner=runner, pem_stdin=_bar_pem())
+
+    manager = MacosCertificateTrustManager(
+        runner=runner, config=MacosCertTrustManagerConfig(elevated=True),
+    )
+    info = manager.get_cert_details(fingerprint=_bar_fp())
+    testbase.assert_equal(info, None)
+
+    runner.results[(
+        "security", "find-certificate", "-a", "-p", _USER_KEYCHAIN,
+    )] = RunResult(exit_code=0, stdout=_foo_pem() + _bar_pem(), stderr="")
+    info = manager.get_cert_details(fingerprint=_bar_fp())
+    testbase.assert_equal(info.fingerprint, _bar_fp())
+    testbase.assert_equal(info.store, "user-ca")
+    openssl_calls = [c for c in runner.calls if c["args"][0] == "openssl"]
+    testbase.assert_equal(openssl_calls[-1]["stdin"], _bar_pem())
+    for call in runner.calls:
+        testbase.assert_equal(call["elevated"], False)
     return

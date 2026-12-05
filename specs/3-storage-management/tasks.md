@@ -36,7 +36,7 @@ items (`[ ]`) identify remaining work.
   Apple_APFS containers).
 
 - [x] 10. `create_volume(spec)` — `diskutil apfs addVolume
-  <container> <fs> <name> -size <bytes>B`; idempotent via APFS
+  <container> <fs> <name> [-quota <bytes>B]` (MYT-638); idempotent via APFS
   volume-name probe; missing-pool returns FAILED unless
   `default_container_id` is set.
 
@@ -44,26 +44,25 @@ items (`[ ]`) identify remaining work.
   <volume_id>`; idempotent via volume-id probe; data-loss advisory on
   success.
 
-- [x] 12. `resize_volume(volume_id, size_bytes)` — APFS path routes
-  through `diskutil apfs resizeContainer <container> <bytes>B`; HFS+
-  path uses `diskutil resizeVolume <volume_id> <bytes>B`; idempotent
-  via 1-MiB tolerance.
+- [x] 12. `resize_volume(volume_id, size_bytes)` — APFS volumes return
+  FAILED (MYT-192); HFS+ path uses `diskutil resizeVolume <volume_id>
+  <bytes>B`; idempotent via 1-MiB tolerance.  New
+  `resize_container(container_id, size_bytes)` — `diskutil apfs
+  resizeContainer <container> <bytes>B`.
 
 - [x] 13. `create_pool(spec)` — `diskutil apfs createContainer
-  <disks...>`; idempotent via Physical-Store membership of any listed
-  disk.
+  <disk>` (exactly one device, MYT-638); idempotent via Physical-Store
+  membership of the disk.
 
 - [x] 14. `delete_pool(pool_name)` — `diskutil apfs deleteContainer
   <pool>`; idempotent via container-reference probe; data-loss
   advisory on success.
 
-- [x] 15. `add_to_pool(pool_name, disk_id)` — `diskutil apfs
-  resizeContainer <pool> 0 <disk>` (the `0` keeps current size while
-  adding the new physical store); idempotent via Physical-Store probe.
+- [x] 15. `add_to_pool(pool_name, disk_id)` — FAILED "not supported
+  on APFS" (MYT-638: diskutil cannot add a physical store).
 
-- [x] 16. `remove_from_pool(pool_name, disk_id)` — `diskutil apfs
-  resizeContainer <pool> 0 -none <disk>`; idempotent via
-  Physical-Store probe; data-loss advisory on success.
+- [x] 16. `remove_from_pool(pool_name, disk_id)` — FAILED "not
+  supported on APFS" (MYT-638).
 
 - [x] 17. `get_volume_info(volume_id)` — indexed lookup over
   `list_volumes()`; returns `None` when not found.
@@ -146,12 +145,10 @@ items (`[ ]`) identify remaining work.
 
 ## Spec deviations from this implementation
 
-- **APFS shared sizing semantics for `resize_volume`.**  The contract
-  verb is `resize_volume(volume_id, size_bytes)` but the underlying
-  command on APFS is `diskutil apfs resizeContainer
-  <container> <bytes>B`.  Every sibling volume's effective ceiling
-  moves with the call.  The implementation surfaces the container id
-  on `target` and documents the semantic in `design.md`.
+- **APFS shared sizing semantics for `resize_volume`.**  An APFS
+  volume has no size of its own, so `resize_volume` refuses APFS
+  volumes (MYT-192); the container is resized with the macOS-only
+  `resize_container` verb, which changes the space of every volume.
 
 - **`MacosPoolSpec.name` is recorded but not consumed.**  `diskutil
   apfs createContainer` does not accept a caller-chosen name —
@@ -176,16 +173,11 @@ items (`[ ]`) identify remaining work.
   `None`.**  Populated from `diskutil info -plist <disk>` /
   `smartctl -i` in a follow-up batch.
 
-- **`add_to_pool` uses `resizeContainer <pool> 0 <disk>`, not
-  `apfs addPhysicalStore`.**  Apple discontinued the standalone
-  `addPhysicalStore` verb; `resizeContainer 0 <disk>` is the
-  documented modern replacement.
-
-- **`remove_from_pool` uses `resizeContainer <pool> 0 -none <disk>`.**
-  This is the `diskutil` man-page idiom for "shrink the container's
-  physical-store list by removing this disk while keeping the current
-  size".  When APFS rejects the eviction (containers in active use)
-  the runner's stderr is surfaced verbatim on a FAILED result.
+- **`add_to_pool` / `remove_from_pool` are not supported on APFS.**
+  diskutil(8): the tokens after the `resizeContainer` size are
+  partition triplets (format, name, size), not physical stores, and
+  no verb adds a store to or removes one from a container (MYT-638).
+  Both verbs return FAILED without running anything.
 
 - **The plutil pipeline is dispatched through the runner.**  Each
   ``diskutil ... -plist`` call is followed by a separate ``plutil

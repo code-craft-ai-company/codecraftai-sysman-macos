@@ -158,3 +158,91 @@ def test_timeout_aspect_forces_default_when_override_disallowed():
     aspect.before_execute(context)
     testbase.assert_equal(context.timeout, 10.0)
     return
+
+
+# ----------------------------------------------------------------------
+# MYT-247 / MYT-248: recorded commands carry no password values
+# ----------------------------------------------------------------------
+
+
+def test_persistence_aspect_redacts_password_arguments():
+    """
+        MYT-247 / MYT-248: the value following a password-bearing flag
+        is not written to the sink; the executed argv on the result is
+        left as it is.
+    """
+    sink = _ListSink()
+    aspect = MacosPersistenceAspect(
+        MacosPersistenceAspectConfig(sink=sink),
+    )
+    executed = [
+        "sudo", "-n", "sysadminctl",
+        "-resetPasswordFor", "bob",
+        "-newPassword", "S3cret-new",
+        "-adminUser", "admin",
+        "-adminPassword", "S3cret-admin",
+    ]
+    context = _empty_context()
+    aspect.before_execute(context)
+    result = MacosRunResult(
+        exit_code=0,
+        stdout="",
+        stderr="",
+        command=list(executed),
+    )
+    aspect.after_execute(context, result)
+
+    testbase.assert_equal(len(sink.lines), 1)
+    testbase.assert_true("S3cret-new" not in sink.lines[0])
+    testbase.assert_true("S3cret-admin" not in sink.lines[0])
+    testbase.assert_true("-newPassword" in sink.lines[0])
+    testbase.assert_true("<redacted>" in sink.lines[0])
+    testbase.assert_true("bob" in sink.lines[0])
+    testbase.assert_equal(result.command, executed)
+
+    join_sink = _ListSink()
+    join_aspect = MacosPersistenceAspect(
+        MacosPersistenceAspectConfig(sink=join_sink),
+    )
+    join_context = _empty_context()
+    join_aspect.before_execute(join_context)
+    join_result = MacosRunResult(
+        exit_code=0,
+        stdout="",
+        stderr="",
+        command=[
+            "dsconfigad", "-add", "corp.example",
+            "-username", "joiner", "-password", "S3cret-join",
+        ],
+    )
+    join_aspect.after_execute(join_context, join_result)
+    testbase.assert_true("S3cret-join" not in join_sink.lines[0])
+    testbase.assert_true("joiner" in join_sink.lines[0])
+    return
+
+
+def test_persistence_aspect_keeps_ordinary_arguments():
+    """
+        MYT-247 / MYT-248: a command without secret-bearing flags is
+        recorded unchanged.
+    """
+    sink = _ListSink()
+    aspect = MacosPersistenceAspect(
+        MacosPersistenceAspectConfig(sink=sink),
+    )
+    context = _empty_context()
+    aspect.before_execute(context)
+    result = MacosRunResult(
+        exit_code=0,
+        stdout="",
+        stderr="",
+        command=["pkill", "-TERM", "-P", "4242"],
+    )
+    aspect.after_execute(context, result)
+
+    testbase.assert_equal(len(sink.lines), 1)
+    testbase.assert_true(
+        "[\"pkill\", \"-TERM\", \"-P\", \"4242\"]" in sink.lines[0],
+    )
+    testbase.assert_true("<redacted>" not in sink.lines[0])
+    return

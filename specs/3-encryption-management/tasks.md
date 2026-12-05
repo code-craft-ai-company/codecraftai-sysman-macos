@@ -36,8 +36,11 @@ items (`[ ]`) identify remaining work.
 
 - [x] 10. `enable_encryption(volume, spec)` — routes to
   `fdesetup enable -inputplist` (boot) or
-  `diskutil apfs encryptVolume` (data); passphrase via stdin
+  `diskutil apfs encryptVolume ... -stdinpassphrase` (data); passphrase via stdin
   (direct or plist-wrapped); idempotent via boot/data status probe.
+  D39: optional `recovery_key_path` (boot) adds `-outputplist`,
+  writes the key 0600 and redacts it from the result; without it the
+  result carries the key and is sensitive.
 
 - [x] 11. `disable_encryption(volume)` — routes to
   `fdesetup disable` (boot) or `diskutil apfs decryptVolume` (data);
@@ -51,16 +54,18 @@ items (`[ ]`) identify remaining work.
 - [x] 13. `list_encrypted_volumes()` — `diskutil apfs list -plist`
   filtered to encrypted volumes.
 
-- [x] 14. `rotate_key(volume)` — `fdesetup changerecovery -personal`
-  (boot only); data-volume calls return FAILED with a descriptive
-  detail.
+- [x] 14. `rotate_key(volume, *, user, passphrase,
+  recovery_key_path)` — `fdesetup changerecovery -personal -inputplist -outputplist` with credentials on stdin; new key
+  written 0600 (boot only); data-volume calls return FAILED with a
+  descriptive detail (MYT-632).
 
-- [x] 15. `backup_recovery_key(volume, path)` — `fdesetup
-  showrecoverykey` then `tee <path>` with the recovery key on
-  stdin; boot only.
+- [x] 15. `backup_recovery_key(volume, path)` — always FAILED
+  (`backup_recovery_key_not_supported_on_macos`), nothing run:
+  fdesetup has no showrecoverykey and a rotation would invalidate an
+  escrowed key; the message points to `rotate_key` (MYT-632).
 
 - [x] 16. `unlock_volume(volume, passphrase)` — `diskutil apfs
-  unlockVolume <volume>` with passphrase via stdin; idempotent via
+  unlockVolume <volume> -stdinpassphrase` with passphrase via stdin; idempotent via
   `diskutil info -plist`'s `Locked` key; boot-volume calls return
   SKIPPED.
 
@@ -140,7 +145,7 @@ items (`[ ]`) identify remaining work.
 
 - [ ] 51. `rotate_key` data-volume rejection test (today the
   manager returns FAILED; a test would lock the contract).
-- [ ] 52. `backup_recovery_key` data-volume rejection test.
+- [x] 52. `backup_recovery_key` rejection test (all volumes; MYT-632).
 - [ ] 53. `unlock_volume` boot-volume SKIPPED test.
 - [ ] 54. `enable_encryption` missing-user rejection test.
 
@@ -165,8 +170,9 @@ items (`[ ]`) identify remaining work.
 
 - **No data-volume recovery-key backup.**  APFS data volumes do
   not have a separate recovery-key concept distinct from the
-  user's passphrase.  The manager rejects data-volume
-  backup-recovery-key calls.
+  user's passphrase.  The manager rejects every backup-recovery-key
+  call (boot included, MYT-632: the current personal key cannot be
+  revealed).
 
 - **`unlock_volume` is data-only.**  Boot-volume unlock is implicit
   in the macOS boot sequence; the manager returns SKIPPED with

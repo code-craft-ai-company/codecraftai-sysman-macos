@@ -30,8 +30,9 @@
 
     Elevation policy:
         Write verbs and ``reload_configuration`` honour
-        ``config.elevated``.  Reads (``read_setting``,
-        ``list_settings``) and idempotency probes never elevate.
+        ``config.elevated``, and so do the reads and idempotency
+        probes inside them (D38).  Read verbs (``read_setting``,
+        ``list_settings``) never elevate.
 """
 
 import os
@@ -46,6 +47,11 @@ from ccai.sysman.common.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+)
+
+from ccai.sysman.macos.writesafety import (
+    READ_FAILED_MESSAGE,
+    read_failure_means_missing,
 )
 
 
@@ -646,7 +652,8 @@ class MacosConfigurationManager(BaseFeatureManager):
         """
             Read a single plist key without raising.  Used as the
             idempotency probe by :meth:`_write_plist_setting` and
-            :meth:`_remove_plist_setting`.
+            :meth:`_remove_plist_setting`; it feeds their write, so it
+            runs with the write's elevation (D38).
 
             :param file: The plist source path.
             :param key: The setting key.
@@ -658,7 +665,9 @@ class MacosConfigurationManager(BaseFeatureManager):
         command = [
             self._typed_config().defaults_command, "read", path_token, key,
         ]
-        run_result = self._runner.run(list(command), elevated=False)
+        run_result = self._runner.run(
+            list(command), elevated=self._config.elevated,
+        )
         if run_result.exit_code != 0:
             rtnval: Optional[str] = None
             return rtnval
@@ -740,7 +749,13 @@ class MacosConfigurationManager(BaseFeatureManager):
         """
         write_command = ["tee", file]
 
-        existing = self._read_file(path=file)
+        existing, read_failure = self._read_for_write(path=file)
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                run_result=read_failure, file=file, key=key,
+            )
+            return failed
+
         existing_content = "" if existing is None else existing
         desired_content = _set_shell_kv(
             content=existing_content, key=key, value=value,
@@ -804,7 +819,13 @@ class MacosConfigurationManager(BaseFeatureManager):
         """
         write_command = ["tee", file]
 
-        existing = self._read_file(path=file)
+        existing, read_failure = self._read_for_write(path=file)
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                run_result=read_failure, file=file, key=key,
+            )
+            return failed
+
         if existing is None:
             skipped = self._build_result(
                 status=MacosConfigActionStatus.SKIPPED,
@@ -894,6 +915,75 @@ class MacosConfigurationManager(BaseFeatureManager):
             rtnval: Optional[str] = None
             return rtnval
         rtnval = run_result.stdout
+        return rtnval
+
+    def _read_for_write(self, *, path: str) -> tuple:
+        """
+            Read the file a write verb is about to rewrite.
+
+            Unlike :meth:`_read_file` this tells a missing file apart
+            from a read that failed for another reason (permission
+            denied, transport failure): only the former may be treated
+            as an empty starting point, because the verb writes the
+            whole file back.
+
+            The read feeds the write, so it runs with the write's
+            elevation (D38); read verbs never elevate.
+
+            :param path: The absolute path to read.
+
+            :returns: ``(content, failure)``.  ``content`` is the file
+                      text, or ``None`` when the file is missing.
+                      ``failure`` is the failed ``RunResult`` when the
+                      current content could not be determined, else
+                      ``None``.
+        """
+        command = ["cat", path]
+        run_result = self._runner.run(
+            list(command), elevated=self._config.elevated,
+        )
+        if run_result.exit_code == 0:
+            rtnval = (run_result.stdout, None)
+            return rtnval
+        if read_failure_means_missing(run_result=run_result):
+            rtnval = (None, None)
+            return rtnval
+        rtnval = (None, run_result)
+        return rtnval
+
+    def _build_read_failure(
+        self,
+        *,
+        run_result,
+        file: str,
+        key: Optional[str],
+    ) -> MacosConfigActionResult:
+        """
+            Build the ``FAILED`` result for a write verb whose read of
+            the current file content failed.  Nothing is written.
+
+            :param run_result: The failed read's ``RunResult``.
+            :param file: The file that could not be read.
+            :param key: The setting key targeted, or None.
+
+            :returns: The :class:`MacosConfigActionResult`.
+        """
+        if key is not None:
+            detail = key
+        else:
+            detail = file
+
+        rtnval = MacosConfigActionResult(
+            status=MacosConfigActionStatus.FAILED,
+            detail=detail,
+            exit_code=run_result.exit_code,
+            stdout=run_result.stdout,
+            stderr=run_result.stderr,
+            command=["cat", file],
+            file=file,
+            key=key,
+            message=READ_FAILED_MESSAGE,
+        )
         return rtnval
 
     def _is_byte_match(

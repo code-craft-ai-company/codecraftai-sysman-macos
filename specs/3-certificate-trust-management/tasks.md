@@ -34,7 +34,8 @@ Unchecked items (`[ ]`) identify out-of-scope or follow-up work.
   - Validates PEM in pure Python.
   - Computes SHA-256 fingerprint in pure Python (uppercase
     no-colon).
-  - Probes keychain via `security find-certificate -Z` for
+  - Probes keychain via `security find-certificate -a -p` + SHA-256
+    match in Python (MYT-190) for
     idempotency.
   - Honours dry-run.
   - Dispatches `security add-trusted-cert -d -r trustRoot -k
@@ -43,7 +44,8 @@ Unchecked items (`[ ]`) identify out-of-scope or follow-up work.
     `user-ca`.
 
 - [x] 9. Implement `remove_trusted_cert(store, fingerprint)`:
-  - Probes keychain via `security find-certificate -Z` for
+  - Probes keychain via `security find-certificate -a -p` + SHA-256
+    match in Python (MYT-190) for
     idempotency.
   - Honours dry-run.
   - Dispatches `security delete-certificate -Z <fp> <keychain>`.
@@ -53,13 +55,14 @@ Unchecked items (`[ ]`) identify out-of-scope or follow-up work.
   - Dispatches `security find-certificate -a -p <keychain>`.
   - Splits multi-PEM stream into envelopes.
   - Pipes each envelope through `openssl x509 -text` for metadata.
-  - Reads never elevate.
+  - Read verbs never elevate.
 
 - [x] 11. Implement `get_cert_details(fingerprint)`:
   - Iterates every supported keychain, dispatches
-    `security find-certificate -Z <fp> -p <keychain>`.
+    `security find-certificate -a -p <keychain>` and matches the
+    SHA-256 in Python (MYT-190).
   - Returns `None` when no match.
-  - Reads never elevate.
+  - Read verbs never elevate.
   - Accepts colonised / non-colonised / prefixed input.
 
 - [x] 12. Implement `update_trust_store()`:

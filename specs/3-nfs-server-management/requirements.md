@@ -226,8 +226,10 @@ standard macOS hosts where the process does not run as root.
    every write verb (``add_export``, ``remove_export``,
    ``reload_exports``, ``set_export_options``) and any chained
    ``nfsd update`` dispatches.
-2. WHEN performing reads (``list_exports``, ``get_export_status``)
+2. WHEN performing read verbs (``list_exports``, ``get_export_status``)
    THE SYSTEM SHALL pass ``elevated=False`` regardless of the config.
+   The ``cat`` of the exports file inside a write verb runs with the
+   write's elevation (D38, MYT-191).
 3. WHEN ``elevated=False`` THE SYSTEM SHALL pass ``elevated=False``
    on every path.
 

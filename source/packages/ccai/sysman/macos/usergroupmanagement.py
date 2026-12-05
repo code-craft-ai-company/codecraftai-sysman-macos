@@ -45,6 +45,15 @@
         The argv recorded on the result is sanitised: every password
         value is replaced with the literal ``"<redacted>"`` so the
         password never leaks into audit logs.
+
+        Known exposure, kept by decision (MYT-248, D38): while
+        ``sysadminctl`` runs (``-password``, ``-newPassword``,
+        ``-adminPassword``), the passwords are visible on the process
+        list (``ps``) and in sudo's log.  sysadminctl has no man page;
+        its built-in help says ``-`` requests a prompt, but whether
+        that prompt reads stdin under ``sudo -n`` cannot be verified
+        without a macOS host.  The argv stays as it is until a macOS
+        run confirms the ``-`` + stdin route.
 """
 
 import os
@@ -1217,12 +1226,17 @@ class MacosUserGroupManager(BaseFeatureManager):
         """
         plan: list[list[str]] = []
         record_path = "/Users/{}".format(name)
+        active_name = name
 
         if changes.new_name is not None and changes.new_name != current.name:
             plan.append([
                 _DSCL, _LOCAL_NODE, "-change",
                 record_path, "RecordName", current.name, changes.new_name,
             ])
+            # The rename runs first, so every later step has to address
+            # the record (and the group member) under its new name.
+            active_name = changes.new_name
+            record_path = "/Users/{}".format(active_name)
 
         if changes.uid is not None and changes.uid != current.uid:
             plan.append([
@@ -1278,7 +1292,7 @@ class MacosUserGroupManager(BaseFeatureManager):
                         continue
                     plan.append([
                         _DSEDITGROUP, "-o", "edit",
-                        "-a", name, "-t", "user",
+                        "-a", active_name, "-t", "user",
                         group_name,
                     ])
             else:
@@ -1289,7 +1303,7 @@ class MacosUserGroupManager(BaseFeatureManager):
                         continue
                     plan.append([
                         _DSEDITGROUP, "-o", "edit",
-                        "-a", name, "-t", "user",
+                        "-a", active_name, "-t", "user",
                         group_name,
                     ])
                 # Then evict surplus memberships.  Skip the user's
@@ -1300,7 +1314,7 @@ class MacosUserGroupManager(BaseFeatureManager):
                         continue
                     plan.append([
                         _DSEDITGROUP, "-o", "edit",
-                        "-d", name, "-t", "user",
+                        "-d", active_name, "-t", "user",
                         observed_name,
                     ])
 
@@ -1687,6 +1701,29 @@ def _parse_dscl_read_output(*, output: str) -> dict:
     return rtnval
 
 
+def _first_record_name(*, value: str) -> str:
+    """
+        Return the canonical record name from a ``RecordName`` value.
+
+        ``RecordName`` is multi-valued: the short name comes first and
+        aliases follow (``admin BUILTIN\\Administrators``, or an
+        Apple-ID alias on a user record), all joined by whitespace in
+        the parsed attribute value.  Only the first value names the
+        record.
+
+        :param value: The parsed ``RecordName`` attribute value.
+
+        :returns: The first whitespace-separated token, or ``""`` when
+                  the value is blank.
+    """
+    tokens = value.split()
+    if len(tokens) == 0:
+        rtnval = ""
+        return rtnval
+    rtnval = tokens[0]
+    return rtnval
+
+
 def _materialise_user_attributes(
     *,
     attributes: dict,
@@ -1704,7 +1741,9 @@ def _materialise_user_attributes(
                   ``shell``, ``full_name`` keys.  Numeric coercion
                   failures default to ``0``.
     """
-    record_name = attributes.get("RecordName", "").strip()
+    record_name = _first_record_name(
+        value=attributes.get("RecordName", ""),
+    )
     if len(record_name) == 0:
         record_name = fallback_name
 
@@ -1747,7 +1786,9 @@ def _materialise_group_attributes(
         :returns: The :class:`MacosGroupInfo` or ``None`` when the
                   ``PrimaryGroupID`` attribute is absent / unparseable.
     """
-    name_value = attributes.get("RecordName", "").strip()
+    name_value = _first_record_name(
+        value=attributes.get("RecordName", ""),
+    )
     if len(name_value) == 0:
         name_value = fallback_name
 

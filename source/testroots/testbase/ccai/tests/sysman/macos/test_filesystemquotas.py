@@ -4,7 +4,7 @@
     All tests use a ``_MockCommandRunner`` that records every
     ``run`` call and returns pre-seeded :class:`RunResult` values
     keyed by argv tuple.  No live ``quotacheck`` / ``quotaon`` /
-    ``setquota`` / ``quota`` / ``repquota`` is invoked.
+    ``edquota`` / ``quota`` / ``repquota`` is invoked.
 """
 
 from dataclasses import dataclass, field
@@ -20,6 +20,8 @@ from ccai.sysman.macos.filesystemquotas import (
     MacosQuotaActionStatus,
     MacosQuotaFilesystemNotMountedError,
     MacosQuotaPrincipalKind,
+    MacosQuotaQueryError,
+    _edquota_editor_script,
     _parse_mount_output,
 )
 
@@ -141,21 +143,25 @@ def _seed_quotaon_status(
     stderr: str = "",
 ) -> None:
     """
-        Seed ``quotaon -p <mountpoint>`` output.
+        Seed the quota status probes (MYT-633: macOS quotaon(8) has
+        no ``-p``): ``test -f <mountpoint>/.quota.ops.user`` and
+        ``.quota.ops.group`` exit 0 when the file is present, 1 when
+        it is absent (``exit_code`` overrides both).
     """
-    user_state = "on" if user_on else "off"
-    group_state = "on" if group_on else "off"
-    body_lines = [
-        "user quota on {} (/dev/disk2s1) is {}".format(mountpoint, user_state),
-        "group quota on {} (/dev/disk2s1) is {}".format(mountpoint, group_state),
-    ]
-    body = "\n".join(body_lines) + "\n"
-    key = ("quotaon", "-p", mountpoint)
-    runner.results[key] = RunResult(
-        exit_code=exit_code,
-        stdout=body if exit_code == 0 else "",
-        stderr=stderr,
-    )
+    for file_name, present in (
+        (".quota.ops.user", user_on),
+        (".quota.ops.group", group_on),
+    ):
+        if exit_code != 0:
+            code = exit_code
+        elif present:
+            code = 0
+        else:
+            code = 1
+        key = ("test", "-f", "{}/{}".format(mountpoint, file_name))
+        runner.results[key] = RunResult(
+            exit_code=code, stdout="", stderr=stderr,
+        )
     return
 
 
@@ -263,7 +269,6 @@ def test_enable_quotas_invokes_quotacheck_and_quotaon():
     mutation_calls = [
         call for call in runner.calls
         if call["args"][0] in ("quotacheck", "quotaon")
-        and (len(call["args"]) < 2 or call["args"][1] != "-p")
     ]
     testbase.assert_equal(len(mutation_calls), 2)
     testbase.assert_equal(
@@ -356,13 +361,32 @@ def test_disable_quotas_invokes_quotaoff():
 # ----------------------------------------------------------------------
 
 
+_EDITOR_DIR = "/tmp/ccai-edquota.Ab12Cd34"
+
+
+def _seed_edquota_dir(runner: _MockCommandRunner) -> None:
+    """
+        Seed ``mktemp -d /tmp/ccai-edquota.XXXXXXXX`` with a private
+        directory path.
+    """
+    runner.results[("mktemp", "-d", "/tmp/ccai-edquota.XXXXXXXX")] = (
+        RunResult(exit_code=0, stdout=_EDITOR_DIR + "\n", stderr="")
+    )
+    return
+
+
 def test_set_user_quota_invokes_setquota():
     """
-        ``set_user_quota`` must invoke ``setquota -u``.
+        MYT-633: macOS has no ``setquota``.  ``set_user_quota``
+        writes the limits with edquota(8) through an EDITOR script
+        in a private ``mktemp -d`` directory: ``tee`` the script,
+        ``chmod 700``, ``env EDITOR=<script> edquota -u <user>``,
+        then ``rm -rf`` the directory.
     """
     runner = _MockCommandRunner()
     _seed_mount_hfs(runner, mountpoint="/Volumes/Backup")
     _seed_quota_user_no_record(runner, user="alice")
+    _seed_edquota_dir(runner)
 
     config = MacosFilesystemQuotasManagerConfig(elevated=True)
     manager = MacosFilesystemQuotasManager(runner=runner, config=config)
@@ -375,14 +399,35 @@ def test_set_user_quota_invokes_setquota():
     )
 
     testbase.assert_equal(result.status, MacosQuotaActionStatus.SUCCESS)
-
-    setquota_calls = [
-        call for call in runner.calls if call["args"][0] == "setquota"
+    write_calls = [
+        call for call in runner.calls
+        if call["args"][0] in ("mktemp", "tee", "chmod", "env", "rm")
     ]
-    testbase.assert_equal(len(setquota_calls), 1)
+    editor = _EDITOR_DIR + "/editor"
     testbase.assert_equal(
-        setquota_calls[0]["args"],
-        ["setquota", "-u", "alice", "204800", "409600", "0", "0", "/Volumes/Backup"],
+        [call["args"] for call in write_calls],
+        [
+            ["mktemp", "-d", "/tmp/ccai-edquota.XXXXXXXX"],
+            ["tee", editor],
+            ["chmod", "700", editor],
+            ["env", "EDITOR=" + editor, "edquota", "-u", "alice"],
+            ["rm", "-rf", _EDITOR_DIR],
+        ],
+    )
+    for call in write_calls:
+        testbase.assert_equal(call["elevated"], True)
+    script = write_calls[1]["stdin"]
+    testbase.assert_true(script.startswith("#!/bin/sh\n"))
+    testbase.assert_true("CCAI_FS=/Volumes/Backup\n" in script)
+    testbase.assert_true(
+        "CCAI_LIMITS='limits (soft = 204800, hard = 409600)'" in script,
+    )
+    testbase.assert_equal(
+        result.command,
+        ["env", "EDITOR=" + editor, "edquota", "-u", "alice"],
+    )
+    testbase.assert_equal(
+        [c for c in runner.calls if c["args"][0] == "setquota"], [],
     )
     return
 
@@ -417,13 +462,15 @@ def test_set_user_quota_skipped_when_match():
 
 def test_set_group_quota_invokes_setquota():
     """
-        ``set_group_quota`` must invoke ``setquota -g``.
+        MYT-633: ``set_group_quota`` runs ``env EDITOR=<script>
+        edquota -g <group>`` (no ``setquota`` on macOS).
     """
     runner = _MockCommandRunner()
     _seed_mount_hfs(runner, mountpoint="/Volumes/Backup")
     runner.results[("quota", "-g", "staff")] = RunResult(
         exit_code=2, stdout="", stderr="",
     )
+    _seed_edquota_dir(runner)
 
     manager = MacosFilesystemQuotasManager(runner=runner)
     result = manager.set_group_quota(
@@ -434,15 +481,88 @@ def test_set_group_quota_invokes_setquota():
     )
 
     testbase.assert_equal(result.status, MacosQuotaActionStatus.SUCCESS)
-
-    setquota_calls = [
-        call for call in runner.calls if call["args"][0] == "setquota"
+    edquota_calls = [
+        call for call in runner.calls if call["args"][0] == "env"
     ]
-    testbase.assert_equal(len(setquota_calls), 1)
+    testbase.assert_equal(len(edquota_calls), 1)
     testbase.assert_equal(
-        setquota_calls[0]["args"],
-        ["setquota", "-g", "staff", "102400", "204800", "0", "0", "/Volumes/Backup"],
+        edquota_calls[0]["args"],
+        ["env", "EDITOR=" + _EDITOR_DIR + "/editor", "edquota", "-g", "staff"],
     )
+    tee_calls = [call for call in runner.calls if call["args"][0] == "tee"]
+    testbase.assert_true(
+        "limits (soft = 102400, hard = 204800)" in tee_calls[0]["stdin"],
+    )
+    return
+
+
+def test_set_quota_editor_script_rewrites_only_the_mount_block_line():
+    """
+        MYT-633: the EDITOR script edits the block-limit line edquota
+        writes for the mountpoint (``<mountpoint>: ...``) and quotes
+        the mountpoint for the shell.
+    """
+    script = _edquota_editor_script(
+        mountpoint="/Volumes/My Disk's", soft_kb=1, hard_kb=2,
+    )
+    testbase.assert_true(
+        "CCAI_FS='/Volumes/My Disk'\"'\"'s'\n" in script,
+    )
+    testbase.assert_true(
+        "index($0, ENVIRON[\"CCAI_FS\"] \": \") == 1" in script,
+    )
+    testbase.assert_true(
+        "sub(/limits \\(soft = [0-9]+, hard = [0-9]+\\)/" in script,
+    )
+    return
+
+
+def test_set_quota_fails_and_runs_no_edquota_without_a_private_dir():
+    """
+        MYT-633: when ``mktemp -d`` does not return a directory under
+        the template the write returns FAILED and edquota never runs.
+    """
+    runner = _MockCommandRunner()
+    _seed_mount_hfs(runner, mountpoint="/Volumes/Backup")
+    _seed_quota_user_no_record(runner, user="alice")
+    runner.results[("mktemp", "-d", "/tmp/ccai-edquota.XXXXXXXX")] = (
+        RunResult(exit_code=1, stdout="", stderr="mktemp: failed")
+    )
+
+    manager = MacosFilesystemQuotasManager(runner=runner)
+    result = manager.set_user_quota(
+        mountpoint="/Volumes/Backup", user="alice",
+        soft_bytes=1024, hard_bytes=2048,
+    )
+
+    testbase.assert_equal(result.status, MacosQuotaActionStatus.FAILED)
+    testbase.assert_equal(
+        [c for c in runner.calls if c["args"][0] in ("env", "tee")], [],
+    )
+    return
+
+
+def test_set_quota_removes_the_editor_dir_when_edquota_fails():
+    """
+        MYT-633: the private editor directory is removed even when
+        edquota fails, and the failure is surfaced.
+    """
+    runner = _MockCommandRunner()
+    _seed_mount_hfs(runner, mountpoint="/Volumes/Backup")
+    _seed_quota_user_no_record(runner, user="alice")
+    _seed_edquota_dir(runner)
+    runner.results[(
+        "env", "EDITOR=" + _EDITOR_DIR + "/editor", "edquota", "-u", "alice",
+    )] = RunResult(exit_code=1, stdout="", stderr="edquota: no such user")
+
+    manager = MacosFilesystemQuotasManager(runner=runner)
+    result = manager.set_user_quota(
+        mountpoint="/Volumes/Backup", user="alice",
+        soft_bytes=1024, hard_bytes=2048,
+    )
+
+    testbase.assert_equal(result.status, MacosQuotaActionStatus.FAILED)
+    testbase.assert_equal(runner.calls[-1]["args"], ["rm", "-rf", _EDITOR_DIR])
     return
 
 
@@ -563,8 +683,9 @@ def test_list_quotas_parses_repquota_output():
 
 def test_get_quota_status_parses_quotaon_output():
     """
-        ``get_quota_status`` on HFS+ must parse ``quotaon -p``
-        output.
+        ``get_quota_status`` on HFS+ reports user / group quotas as
+        active when ``.quota.ops.user`` / ``.quota.ops.group`` exist
+        at the filesystem root (MYT-633: quotaon(8) has no ``-p``).
     """
     runner = _MockCommandRunner()
     _seed_mount_hfs(runner, mountpoint="/Volumes/Backup")
@@ -582,6 +703,34 @@ def test_get_quota_status_parses_quotaon_output():
     testbase.assert_equal(status.group_quotas_active, False)
     testbase.assert_equal(status.enabled, True)
     testbase.assert_equal(status.filesystem_type, "hfs")
+    testbase.assert_equal(
+        [c["args"] for c in runner.calls if c["args"][0] != "mount"],
+        [
+            ["test", "-f", "/Volumes/Backup/.quota.ops.user"],
+            ["test", "-f", "/Volumes/Backup/.quota.ops.group"],
+        ],
+    )
+    return
+
+
+def test_get_quota_status_raises_when_the_probe_errors():
+    """
+        MYT-633: a ``test`` exit status above 1 is a probe error and
+        raises :class:`MacosQuotaQueryError`.
+    """
+    runner = _MockCommandRunner()
+    _seed_mount_hfs(runner, mountpoint="/Volumes/Backup")
+    _seed_quotaon_status(
+        runner, mountpoint="/Volumes/Backup",
+        user_on=False, group_on=False, exit_code=2, stderr="test: error",
+    )
+    manager = MacosFilesystemQuotasManager(runner=runner)
+    raised = False
+    try:
+        manager.get_quota_status(mountpoint="/Volumes/Backup")
+    except MacosQuotaQueryError:
+        raised = True
+    testbase.assert_true(raised)
     return
 
 
@@ -611,7 +760,6 @@ def test_writes_elevate():
     mutation_calls = [
         call for call in runner.calls
         if call["args"][0] in ("quotacheck", "quotaon")
-        and (len(call["args"]) < 2 or call["args"][1] != "-p")
     ]
     testbase.assert_equal(len(mutation_calls), 2)
     for call in mutation_calls:
@@ -709,7 +857,7 @@ def test_apfs_returns_failed_with_detail():
 
     quota_command_calls = [
         call for call in runner.calls
-        if call["args"][0] in ("quotacheck", "quotaon", "quotaoff", "setquota")
+        if call["args"][0] in ("quotacheck", "quotaon", "quotaoff", "env")
     ]
     testbase.assert_equal(len(quota_command_calls), 0)
     return
@@ -718,7 +866,7 @@ def test_apfs_returns_failed_with_detail():
 def test_apfs_set_user_quota_returns_failed_with_detail():
     """
         ``set_user_quota`` against APFS must return FAILED
-        without invoking ``setquota``.
+        without invoking ``edquota``.
     """
     runner = _MockCommandRunner()
     _seed_mount_apfs(runner, mountpoint="/Volumes/Data")
@@ -734,10 +882,10 @@ def test_apfs_set_user_quota_returns_failed_with_detail():
     testbase.assert_equal(result.status, MacosQuotaActionStatus.FAILED)
     testbase.assert_equal(result.detail, "apfs_no_quota_support")
 
-    setquota_calls = [
-        call for call in runner.calls if call["args"][0] == "setquota"
+    edquota_calls = [
+        call for call in runner.calls if call["args"][0] in ("env", "mktemp")
     ]
-    testbase.assert_equal(len(setquota_calls), 0)
+    testbase.assert_equal(len(edquota_calls), 0)
     return
 
 

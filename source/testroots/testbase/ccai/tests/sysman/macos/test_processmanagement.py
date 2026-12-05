@@ -514,3 +514,121 @@ def test_reads_never_elevate():
 
     testbase.assert_equal(len(elevated_calls), 0)
     return
+
+
+# ----------------------------------------------------------------------
+# MYT-119: the started process does not inherit the runner's pipes
+# ----------------------------------------------------------------------
+
+
+def test_start_process_detaches_stdio_of_the_background_process():
+    """
+        MYT-119: the background command gets /dev/null for stdin,
+        stdout and stderr; otherwise the capturing runner would block
+        until the started program exits.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = _ok()
+
+    spec = MacosProcessSpec(executable="/usr/sbin/mydaemon", args=["--fg"])
+    manager = MacosProcessManager(runner, MacosProcessManagerConfig())
+    result = manager.start_process(spec=spec)
+
+    testbase.assert_equal(result.status, MacosProcessActionStatus.SUCCESS)
+    testbase.assert_equal(
+        result.command,
+        [
+            "nohup", "sh", "-c",
+            "'/usr/sbin/mydaemon' '--fg' >/dev/null 2>&1 </dev/null &",
+        ],
+    )
+
+    start_calls = [c for c in runner.calls if c["args"][:1] == ["nohup"]]
+    testbase.assert_equal(len(start_calls), 1)
+    testbase.assert_equal(start_calls[0]["args"], result.command)
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-635: EPERM from ``kill -0`` means "still running"
+# ----------------------------------------------------------------------
+
+
+@dataclass
+class _SequenceRunner:
+    """
+        ``ICommandRunner`` stand-in that returns queued results in
+        order; the last one repeats.
+    """
+
+    sequence: list = field(default_factory=list)
+    calls: list = field(default_factory=list)
+
+    def run(
+        self,
+        args: list,
+        *,
+        elevated: bool = False,
+        cwd: Optional[str] = None,
+        env: Optional[dict] = None,
+        stdin: Optional[str] = None,
+        timeout: Optional[float] = None,
+        on_output: Optional[Callable[[str], None]] = None,
+        on_error: Optional[Callable[[str], None]] = None,
+        capture_output: bool = True,
+    ) -> RunResult:
+        self.calls.append({"args": list(args), "elevated": elevated})
+        index = min(len(self.calls), len(self.sequence)) - 1
+        rtnval = self.sequence[index]
+        return rtnval
+
+
+def test_wait_for_process_keeps_waiting_on_operation_not_permitted():
+    """
+        MYT-635: a ``kill -0`` that fails with EPERM (process owned by
+        another user) does not end the wait; "No such process" does.
+    """
+    runner = _SequenceRunner(sequence=[
+        RunResult(
+            exit_code=1, stdout="",
+            stderr="kill: 1: Operation not permitted",
+        ),
+        RunResult(
+            exit_code=1, stdout="",
+            stderr="kill: 1: Operation not permitted",
+        ),
+        RunResult(
+            exit_code=1, stdout="", stderr="kill: 1: No such process",
+        ),
+    ])
+    manager = MacosProcessManager(
+        runner, MacosProcessManagerConfig(wait_poll_interval_seconds=0.0),
+    )
+    outcome = manager.wait_for_process(pid=1, timeout_seconds=30.0)
+
+    testbase.assert_equal(outcome.timed_out, False)
+    testbase.assert_equal(len(runner.calls), 3)
+    for call in runner.calls:
+        testbase.assert_equal(call["args"], ["kill", "-0", "1"])
+        testbase.assert_equal(call["elevated"], False)
+    return
+
+
+def test_wait_for_process_times_out_for_foreign_process():
+    """
+        MYT-635: a process of another user that never ends is reported
+        as a timeout, not as "exited".
+    """
+    runner = _SequenceRunner(sequence=[
+        RunResult(
+            exit_code=1, stdout="",
+            stderr="kill: 1: Operation not permitted",
+        ),
+    ])
+    manager = MacosProcessManager(
+        runner, MacosProcessManagerConfig(wait_poll_interval_seconds=0.0),
+    )
+    outcome = manager.wait_for_process(pid=1, timeout_seconds=0.0)
+
+    testbase.assert_equal(outcome.timed_out, True)
+    return

@@ -661,7 +661,8 @@ def test_restore_dispatches_cp_when_differs():
 
 def test_reads_never_elevate_even_when_config_elevated():
     """
-        Reads never elevate even when config.elevated is True.
+        Read verbs never elevate even when config.elevated is True
+        (D38: only reads that feed a write elevate).
     """
     plist_path = "/Library/Preferences/com.example.app.plist"
     runner = _MockCommandRunner()
@@ -717,4 +718,121 @@ def test_failed_command_surfaces_stderr_in_result():
     testbase.assert_equal(result.status, MacosConfigActionStatus.FAILED)
     testbase.assert_equal(result.exit_code, 1)
     testbase.assert_true("permission denied" in result.stderr)
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-191: a text file is never rewritten from a failed read
+# ----------------------------------------------------------------------
+
+
+def test_write_setting_text_fails_when_the_file_cannot_be_read():
+    """
+        MYT-191: an unreadable plain-text file is not replaced by a
+        file holding only the new key.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("cat", "/etc/example.conf")] = RunResult(
+        exit_code=1,
+        stdout="",
+        stderr="cat: /etc/example.conf: Permission denied",
+    )
+
+    manager = MacosConfigurationManager(
+        runner=runner,
+        config=MacosConfigManagerConfig(elevated=True),
+    )
+    result = manager.write_setting(
+        file="/etc/example.conf", key="KEY1", value="new",
+    )
+
+    testbase.assert_equal(result.status, MacosConfigActionStatus.FAILED)
+    testbase.assert_equal(result.command, ["cat", "/etc/example.conf"])
+    testbase.assert_true("Permission denied" in result.stderr)
+    tee_calls = [c for c in runner.calls if c["args"][:1] == ["tee"]]
+    testbase.assert_equal(tee_calls, [])
+    return
+
+
+def test_write_setting_text_creates_a_missing_file():
+    """
+        MYT-191: a missing file is still created with the new key.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("cat", "/etc/example.conf")] = RunResult(
+        exit_code=1,
+        stdout="",
+        stderr="cat: /etc/example.conf: No such file or directory",
+    )
+
+    manager = MacosConfigurationManager(
+        runner=runner,
+        config=MacosConfigManagerConfig(elevated=True),
+    )
+    result = manager.write_setting(
+        file="/etc/example.conf", key="KEY1", value="new",
+    )
+
+    testbase.assert_equal(result.status, MacosConfigActionStatus.SUCCESS)
+    tee_calls = [c for c in runner.calls if c["args"][:1] == ["tee"]]
+    testbase.assert_equal(len(tee_calls), 1)
+    testbase.assert_true('KEY1="new"' in tee_calls[0]["stdin"])
+    return
+
+
+def test_remove_setting_text_fails_when_the_file_cannot_be_read():
+    """
+        MYT-191: an unreadable file is reported FAILED, not SKIPPED as
+        "file does not exist".
+    """
+    runner = _MockCommandRunner()
+    runner.results[("cat", "/etc/example.conf")] = RunResult(
+        exit_code=1,
+        stdout="",
+        stderr="cat: /etc/example.conf: Permission denied",
+    )
+
+    manager = MacosConfigurationManager(
+        runner=runner,
+        config=MacosConfigManagerConfig(elevated=True),
+    )
+    result = manager.remove_setting(file="/etc/example.conf", key="KEY1")
+
+    testbase.assert_equal(result.status, MacosConfigActionStatus.FAILED)
+    tee_calls = [c for c in runner.calls if c["args"][:1] == ["tee"]]
+    testbase.assert_equal(tee_calls, [])
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-191 (D38): the read that feeds a write uses the write's elevation
+# ----------------------------------------------------------------------
+
+def test_write_verbs_read_with_the_write_elevation():
+    """
+        MYT-191: the ``cat`` of a plain-text file and the ``defaults
+        read`` idempotency probe inside write verbs run with
+        ``config.elevated``.
+    """
+    plist_path = "/Library/Preferences/com.example.app.plist"
+    for elevated in [True, False]:
+        runner = _MockCommandRunner()
+        runner.results[("cat", "/etc/example.conf")] = RunResult(
+            exit_code=0, stdout='KEY1="old"\n', stderr="",
+        )
+        manager = MacosConfigurationManager(
+            runner=runner,
+            config=MacosConfigManagerConfig(elevated=elevated),
+        )
+        manager.write_setting(file="/etc/example.conf", key="KEY1", value="new")
+        manager.remove_setting(file="/etc/example.conf", key="KEY1")
+        manager.write_setting(file=plist_path, key="Theme", value="Dark")
+
+        probes = [
+            c for c in runner.calls
+            if c["args"][0] == "cat" or c["args"][:2] == ["defaults", "read"]
+        ]
+        testbase.assert_equal(len(probes), 3)
+        for call in probes:
+            testbase.assert_equal(call["elevated"], elevated)
     return

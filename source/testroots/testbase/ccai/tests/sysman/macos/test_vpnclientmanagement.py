@@ -114,10 +114,25 @@ def _aspects() -> Aspects:
     return rtnval
 
 
+_STAGING_DIR = "/var/tmp/ccai-vpn-pkg.Ab12Cd34"
+
+
+def _seed_staging_dir(*, runner: _MockCommandRunner) -> None:
+    """
+        Seed ``mktemp -d`` to return the private staging directory
+        (MYT-024).
+    """
+    runner.results[("mktemp", "-d")] = RunResult(
+        exit_code=0, stdout=_STAGING_DIR + "\n", stderr="",
+    )
+    return
+
+
 def _seed_tailscale_absent(*, runner: _MockCommandRunner) -> None:
     """
         Seed ``brew list --versions tailscale`` to indicate absence.
     """
+    _seed_staging_dir(runner=runner)
     runner.results[("brew", "list", "--versions", "tailscale")] = RunResult(
         exit_code=1, stdout="", stderr="",
     )
@@ -163,6 +178,7 @@ def _seed_twingate_absent(*, runner: _MockCommandRunner) -> None:
     """
         Seed ``pkgutil --pkg-info`` to report Twingate absent.
     """
+    _seed_staging_dir(runner=runner)
     runner.results[("pkgutil", "--pkg-info", "com.twingate.connector")] = (
         RunResult(exit_code=1, stdout="", stderr="No receipt")
     )
@@ -404,7 +420,7 @@ def test_install_tailscale_failed_on_installer_error():
     runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
     runner.results[
         ("installer", "-pkg",
-         "/var/tmp/ccai/vpn-pkgs/Tailscale.pkg",
+         _STAGING_DIR + "/Tailscale.pkg",
          "-target", "/")
     ] = RunResult(exit_code=1, stdout="", stderr="installer failed")
 
@@ -1279,4 +1295,327 @@ def test_bring_up_tailscale_requires_elevation_when_not_elevated():
         if c["args"][:3] == ["launchctl", "bootstrap", "system"]
     ]
     testbase.assert_equal(len(bootstrap_calls), 0)
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-024: a downloaded .pkg is signature-checked before installer runs
+# ----------------------------------------------------------------------
+
+
+_TAILSCALE_PKG_PATH = _STAGING_DIR + "/Tailscale.pkg"
+
+
+def test_install_tailscale_pkg_checks_signature_before_installer():
+    """
+        MYT-024: ``pkgutil --check-signature`` runs on the staged
+        package after the download and before ``installer``.
+    """
+    runner = _MockCommandRunner()
+    _seed_tailscale_absent(runner=runner)
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+
+    config = MacosVPNClientManagerConfig(
+        install_source=InstallSource.PKG, elevated=True,
+    )
+    manager = MacosVPNClientManager(runner=runner, config=config)
+    result = manager.install_tailscale(
+        version=None, channel="stable", aspects=_aspects(),
+    )
+
+    testbase.assert_equal(result.status, MacosVPNActionStatus.SUCCESS)
+
+    verbs = [c["args"][0] for c in runner.calls]
+    curl_index = verbs.index("curl")
+    installer_index = verbs.index("installer")
+    check_indices = [
+        index for index, c in enumerate(runner.calls)
+        if c["args"] == ["pkgutil", "--check-signature", _TAILSCALE_PKG_PATH]
+    ]
+    testbase.assert_equal(len(check_indices), 1)
+    testbase.assert_true(curl_index < check_indices[0])
+    testbase.assert_true(check_indices[0] < installer_index)
+    return
+
+
+def test_install_tailscale_pkg_refuses_unsigned_package():
+    """
+        MYT-024: a package that fails the signature check is never
+        handed to ``installer``.
+    """
+    runner = _MockCommandRunner()
+    _seed_tailscale_absent(runner=runner)
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    runner.results[
+        ("pkgutil", "--check-signature", _TAILSCALE_PKG_PATH)
+    ] = RunResult(
+        exit_code=1,
+        stdout='Package "Tailscale.pkg":\n   Status: no signature\n',
+        stderr="",
+    )
+
+    config = MacosVPNClientManagerConfig(
+        install_source=InstallSource.PKG, elevated=True,
+    )
+    manager = MacosVPNClientManager(runner=runner, config=config)
+    result = manager.install_tailscale(
+        version=None, channel="stable", aspects=_aspects(),
+    )
+
+    testbase.assert_equal(result.status, MacosVPNActionStatus.FAILED)
+    testbase.assert_equal(result.detail, "pkg signature check failed")
+    installer_calls = [
+        c for c in runner.calls if c["args"][:1] == ["installer"]
+    ]
+    testbase.assert_equal(installer_calls, [])
+    return
+
+
+def test_install_twingate_pkg_refuses_unexpected_team():
+    """
+        MYT-024: when an expected team identifier is configured, a
+        validly signed package from another team is refused.
+    """
+    pkg_path = _STAGING_DIR + "/TwingateConnector.pkg"
+    runner = _MockCommandRunner()
+    _seed_twingate_absent(runner=runner)
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    runner.results[("pkgutil", "--check-signature", pkg_path)] = RunResult(
+        exit_code=0,
+        stdout=(
+            'Package "TwingateConnector.pkg":\n'
+            "   Status: signed by a developer certificate issued by Apple"
+            " for distribution\n"
+            "   Certificate Chain:\n"
+            "    1. Developer ID Installer: Somebody Else (ABCDE12345)\n"
+        ),
+        stderr="",
+    )
+
+    config = MacosVPNClientManagerConfig(
+        elevated=True, twingate_pkg_team_id="ZZZZZ99999",
+    )
+    manager = MacosVPNClientManager(runner=runner, config=config)
+    result = manager.install_twingate_connector(
+        version=None, aspects=_aspects(),
+    )
+
+    testbase.assert_equal(result.status, MacosVPNActionStatus.FAILED)
+    testbase.assert_equal(
+        result.detail, "pkg is not signed by the expected team",
+    )
+    installer_calls = [
+        c for c in runner.calls if c["args"][:1] == ["installer"]
+    ]
+    testbase.assert_equal(installer_calls, [])
+    return
+
+
+def test_install_pkg_signature_check_can_be_disabled():
+    """
+        MYT-024: ``verify_pkg_signature=False`` is the explicit opt-out;
+        no ``pkgutil --check-signature`` call is made.
+    """
+    runner = _MockCommandRunner()
+    _seed_tailscale_absent(runner=runner)
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+
+    config = MacosVPNClientManagerConfig(
+        install_source=InstallSource.PKG, verify_pkg_signature=False,
+    )
+    manager = MacosVPNClientManager(runner=runner, config=config)
+    result = manager.install_tailscale(
+        version=None, channel="stable", aspects=_aspects(),
+    )
+
+    testbase.assert_equal(result.status, MacosVPNActionStatus.SUCCESS)
+    check_calls = [
+        c for c in runner.calls
+        if c["args"][:2] == ["pkgutil", "--check-signature"]
+    ]
+    testbase.assert_equal(check_calls, [])
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-024 (D38): private mktemp -d staging
+# ----------------------------------------------------------------------
+
+
+def test_install_pkg_stages_in_a_private_mktemp_directory():
+    """
+        MYT-024: the package is downloaded into a directory created by
+        ``mktemp -d`` under ``pkg_cache_dir``; mktemp, curl, the
+        signature check and installer all run with the write elevation,
+        and the directory is removed afterwards.
+    """
+    runner = _MockCommandRunner()
+    _seed_tailscale_absent(runner=runner)
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+
+    config = MacosVPNClientManagerConfig(
+        install_source=InstallSource.PKG, elevated=True,
+    )
+    manager = MacosVPNClientManager(runner=runner, config=config)
+    result = manager.install_tailscale(
+        version=None, channel="stable", aspects=_aspects(),
+    )
+
+    testbase.assert_equal(result.status, MacosVPNActionStatus.SUCCESS)
+    pkg_path = _STAGING_DIR + "/Tailscale.pkg"
+    expected = [
+        (["mktemp", "-d", "/var/tmp/ccai-vpn-pkg.XXXXXXXX"], True),
+        (["curl", "-fsSL", "-o", pkg_path,
+          "https://pkgs.tailscale.com/stable/Tailscale.pkg"], True),
+        (["pkgutil", "--check-signature", pkg_path], True),
+        (["installer", "-pkg", pkg_path, "-target", "/"], True),
+        (["rm", "-rf", _STAGING_DIR], True),
+    ]
+    staged = [
+        (c["args"], c["elevated"]) for c in runner.calls
+        if c["args"][0] in ("mktemp", "curl", "installer", "rm")
+        or c["args"][:2] == ["pkgutil", "--check-signature"]
+    ]
+    testbase.assert_equal(staged, expected)
+    testbase.assert_equal(
+        result.command, ["installer", "-pkg", pkg_path, "-target", "/"],
+    )
+    return
+
+
+def test_install_pkg_uses_configured_parent_for_the_staging_template():
+    """
+        MYT-024: ``pkg_cache_dir`` is the parent of the mktemp template.
+    """
+    runner = _MockCommandRunner()
+    _seed_twingate_absent(runner=runner)
+    runner.results[("mktemp", "-d")] = RunResult(
+        exit_code=0, stdout="/opt/stage/ccai-vpn-pkg.Zz9Yy8Xx\n", stderr="",
+    )
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+
+    config = MacosVPNClientManagerConfig(
+        elevated=True, pkg_cache_dir="/opt/stage/",
+    )
+    manager = MacosVPNClientManager(runner=runner, config=config)
+    result = manager.install_twingate_connector(
+        version=None, aspects=_aspects(),
+    )
+
+    testbase.assert_equal(result.status, MacosVPNActionStatus.SUCCESS)
+    mktemp_calls = [c for c in runner.calls if c["args"][0] == "mktemp"]
+    testbase.assert_equal(
+        mktemp_calls[0]["args"],
+        ["mktemp", "-d", "/opt/stage/ccai-vpn-pkg.XXXXXXXX"],
+    )
+    testbase.assert_equal(
+        result.command,
+        ["installer", "-pkg",
+         "/opt/stage/ccai-vpn-pkg.Zz9Yy8Xx/TwingateConnector.pkg",
+         "-target", "/"],
+    )
+    return
+
+
+def test_install_pkg_fails_when_mktemp_returns_no_private_directory():
+    """
+        MYT-024: an unexpected ``mktemp`` answer (failure, empty output
+        or a path outside the template) stops the install before any
+        download.
+    """
+    for mktemp_result in [
+        RunResult(exit_code=1, stdout="", stderr="mktemp: failed"),
+        RunResult(exit_code=0, stdout="", stderr=""),
+        RunResult(exit_code=0, stdout="/tmp/elsewhere\n", stderr=""),
+    ]:
+        runner = _MockCommandRunner()
+        _seed_tailscale_absent(runner=runner)
+        runner.results[("mktemp", "-d")] = mktemp_result
+        runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+
+        config = MacosVPNClientManagerConfig(
+            install_source=InstallSource.PKG, elevated=True,
+        )
+        manager = MacosVPNClientManager(runner=runner, config=config)
+        result = manager.install_tailscale(
+            version=None, channel="stable", aspects=_aspects(),
+        )
+
+        testbase.assert_equal(result.status, MacosVPNActionStatus.FAILED)
+        testbase.assert_equal(
+            result.detail,
+            "failed to create a private pkg staging directory",
+        )
+        later = [
+            c for c in runner.calls
+            if c["args"][0] in ("curl", "installer")
+        ]
+        testbase.assert_equal(later, [])
+    return
+
+
+def test_install_pkg_removes_staging_dir_after_a_refused_signature():
+    """
+        MYT-024: the staging directory is removed when the signature
+        check refuses the package, and when the download fails.
+    """
+    runner = _MockCommandRunner()
+    _seed_tailscale_absent(runner=runner)
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    runner.results[
+        ("pkgutil", "--check-signature", _TAILSCALE_PKG_PATH)
+    ] = RunResult(exit_code=1, stdout="Status: no signature\n", stderr="")
+
+    config = MacosVPNClientManagerConfig(
+        install_source=InstallSource.PKG, elevated=True,
+    )
+    manager = MacosVPNClientManager(runner=runner, config=config)
+    result = manager.install_tailscale(
+        version=None, channel="stable", aspects=_aspects(),
+    )
+    testbase.assert_equal(result.status, MacosVPNActionStatus.FAILED)
+    rm_calls = [c["args"] for c in runner.calls if c["args"][0] == "rm"]
+    testbase.assert_equal(rm_calls, [["rm", "-rf", _STAGING_DIR]])
+
+    runner = _MockCommandRunner()
+    _seed_tailscale_absent(runner=runner)
+    runner.default_result = RunResult(exit_code=0, stdout="", stderr="")
+    runner.results[("curl",)] = RunResult(
+        exit_code=22, stdout="", stderr="404",
+    )
+    manager = MacosVPNClientManager(runner=runner, config=config)
+    result = manager.install_tailscale(
+        version=None, channel="stable", aspects=_aspects(),
+    )
+    testbase.assert_equal(result.status, MacosVPNActionStatus.FAILED)
+    testbase.assert_equal(result.detail, "failed to download pkg")
+    rm_calls = [c["args"] for c in runner.calls if c["args"][0] == "rm"]
+    testbase.assert_equal(rm_calls, [["rm", "-rf", _STAGING_DIR]])
+    return
+
+
+def test_install_pkg_dry_run_shows_the_mktemp_template_path():
+    """
+        MYT-024: a dry run runs nothing and reports the installer argv
+        with the staging template in place of the not yet created
+        directory.
+    """
+    runner = _MockCommandRunner()
+    _seed_tailscale_absent(runner=runner)
+
+    config = MacosVPNClientManagerConfig(
+        install_source=InstallSource.PKG, elevated=True, dry_run=True,
+    )
+    manager = MacosVPNClientManager(runner=runner, config=config)
+    result = manager.install_tailscale(
+        version=None, channel="stable", aspects=_aspects(),
+    )
+
+    testbase.assert_equal(
+        result.command,
+        ["installer", "-pkg",
+         "/var/tmp/ccai-vpn-pkg.XXXXXXXX/Tailscale.pkg", "-target", "/"],
+    )
+    mktemp_calls = [c for c in runner.calls if c["args"][0] == "mktemp"]
+    testbase.assert_equal(mktemp_calls, [])
     return

@@ -6,7 +6,7 @@ The filesystem-quotas feature is implemented as a single
 module, `ccai.sysman.macos.filesystemquotas`, exposing a
 `MacosFilesystemQuotasManager` class that wraps the BSD
 `quota` family — `quotacheck`, `quotaon`, `quotaoff`,
-`setquota`, `quota`, `repquota` — through the `ICommandRunner`
+`edquota`, `quota`, `repquota` — through the `ICommandRunner`
 abstraction.  It also issues a `mount` probe per call so the
 manager can decide whether the target filesystem is quota-aware
 (HFS+ / UFS) or APFS (no quota subsystem).
@@ -76,14 +76,14 @@ macOS feature.
 │    disable_quotas (quotaoff)                                │
 │                                                             │
 │  Limits (writes, HFS+ only):                                │
-│    set_user_quota (setquota -u)                             │
-│    set_group_quota (setquota -g)                            │
+│    set_user_quota (edquota -u via EDITOR script)            │
+│    set_group_quota (edquota -g via EDITOR script)           │
 │                                                             │
 │  Queries (reads, no elevation):                             │
 │    get_user_quota (quota -u)                                │
 │    get_group_quota (quota -g)                               │
 │    list_quotas (repquota -ug)                               │
-│    get_quota_status (quotaon -p + mount fstype)             │
+│    get_quota_status (.quota.ops.* probe + mount fstype)     │
 └────────────────────────┬────────────────────────────────────┘
                          │ delegates to
                          ▼
@@ -192,10 +192,10 @@ blocks (same as Ubuntu).  The manager normalises to bytes.
 
 | Concept | Cross-OS contract | macOS native | Notes |
 |---------|-------------------|--------------|-------|
-| Soft block limit | `block_soft` (bytes) | `setquota` arg in 1-KiB blocks | Multiply by 1024 on read; divide by 1024 on write. |
-| Hard block limit | `block_hard` (bytes) | `setquota` arg in 1-KiB blocks | Same as above. |
+| Soft block limit | `block_soft` (bytes) | edquota `limits (soft = N, ...)` in 1-KiB blocks | Multiply by 1024 on read; divide by 1024 on write. |
+| Hard block limit | `block_hard` (bytes) | edquota `limits (..., hard = N)` in 1-KiB blocks | Same as above. |
 | Block usage | `block_used` (bytes) | `quota -u` reports KiB | Multiply by 1024 on read. |
-| Inode soft / hard | `inode_*` (count) | `setquota` arg in counts | 0 = no inode enforcement. |
+| Inode soft / hard | `inode_*` (count) | edquota inode line | Left unchanged by the set verbs. |
 | Grace period | `grace_*` (str) | `quota -u` reports seconds | Mapped to `grace_period_seconds`. |
 | Filesystem type | `fstype` | `mount` output token | `"hfs"`, `"apfs"`, `"ufs"`, ... |
 
@@ -282,8 +282,16 @@ Returns True when `fstype` is in
 2. `_detect_fstype` mount validation.
 3. APFS check → `FAILED detail="apfs_no_quota_support"`.
 4. Probe `get_user_quota`; SKIPPED on match.
-5. Dispatch `["setquota", "-u", user, str(soft_kb),
-   str(hard_kb), "0", "0", mountpoint]`.
+5. MYT-633 (macOS has no `setquota`): `mktemp -d
+   /tmp/ccai-edquota.XXXXXXXX` (0700, BSD mktemp(1)); `tee
+   <dir>/editor` with a /bin/sh script; `chmod 700 <dir>/editor`;
+   dispatch `["env", "EDITOR=<dir>/editor", "edquota", "-u", user]`
+   (edquota(8) runs `$EDITOR <file>` and applies the edited file;
+   env(1) sets EDITOR after sudo); `rm -rf <dir>` in all cases.  The
+   script uses awk to set `limits (soft = <soft_kb>, hard =
+   <hard_kb>)` on the line starting `<mountpoint>: `; the mountpoint
+   reaches awk through the environment.  Dry-run / SKIPPED results
+   record the edquota argv with the mktemp template path.
 
 ### `set_group_quota(...)`
 
@@ -347,10 +355,13 @@ breach; the parser strips it.
 Same shape as Ubuntu; the BSD `repquota` produces a two-section
 report keyed on `*** Report for user/group quotas`.
 
-### `quotaon -p <mountpoint>` parser
+### Quota status probe
 
-Same as Ubuntu: lines of the form
-`user quota on <mountpoint> (<dev>) is on/off`.
+macOS quotaon(8) has no `-p` (MYT-633).  `get_quota_status` runs
+`test -f <mountpoint>/.quota.ops.user` and `test -f
+<mountpoint>/.quota.ops.group` (quotaon(8): quotas apply to a
+filesystem whose root holds these files); exit 0 = active, 1 =
+inactive, anything else raises `MacosQuotaQueryError`.
 
 ---
 
@@ -390,7 +401,7 @@ have-been argv.
 
 The probe runs after the dry-run guard but before the actual
 mutation.  The APFS gate runs even before the probe so that an
-APFS write returns FAILED without ever calling `quotaon -p`.
+APFS write returns FAILED without ever running the status probe.
 
 ---
 
@@ -434,8 +445,8 @@ APFS write returns FAILED without ever calling `quotaon -p`.
 - Per-verb command-construction tests asserting the exact argv.
 - Per-verb idempotency tests on HFS+.
 - Per-verb dry-run tests asserting no runner call.
-- Parser tests for `mount`, `quota`, `repquota`,
-  `quotaon -p`.
+- Parser tests for `mount`, `quota`, `repquota`; status-probe
+  tests for the `.quota.ops.*` files.
 - Unknown-principal test for `get_user_quota`.
 - Elevation-on-writes test.
 - No-elevation-on-reads test.

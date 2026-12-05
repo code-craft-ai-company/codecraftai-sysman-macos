@@ -24,7 +24,10 @@ without requiring a live system.  Administrator passwords land on
 the runner-bound argv (because `dsconfigad` accepts the password on
 argv) but are scrubbed to the literal `<redacted>` token in the argv
 recorded on the `MacosIdentityActionResult` so the password never
-leaks into audit captures.
+leaks into audit captures.  The password remains visible on the process
+list and in sudo's log while `dsconfigad` runs; this is kept by decision
+(MYT-247, D38) until a macOS host confirms that dsconfigad's password
+prompt reads stdin.
 
 This feature does NOT manage local user accounts (see
 `3-user-group-management`), does NOT provision MDM policy (out of

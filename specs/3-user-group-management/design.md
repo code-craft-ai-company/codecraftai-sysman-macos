@@ -421,6 +421,12 @@ carrying the runner's exit code, stdout, and stderr.
 Tests assert that none of `command`, `stdout`, `stderr` contains the plaintext
 password.  Persistence aspects therefore only ever record the sanitised argv.
 
+Known exposure, kept by decision (MYT-248, D38): while `sysadminctl` runs, the
+passwords are visible on the process list (`ps`) and in sudo's log.  The tool's
+built-in help says `-` requests a prompt, but whether that prompt reads stdin
+under `sudo -n` is unverified; the argv stays until a macOS host confirms the
+`-` + stdin route.
+
 ---
 
 ## Correctness Properties

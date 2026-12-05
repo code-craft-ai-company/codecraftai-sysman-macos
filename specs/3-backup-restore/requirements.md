@@ -95,7 +95,7 @@ immediate risky change.
    `TIME_MACHINE` THE SYSTEM SHALL invoke `tmutil startbackup --auto`
    through the runner with `elevated=True`.
 2. WHEN the spec's `kind` is `RSYNC` THE SYSTEM SHALL invoke
-   `rsync -aAXv --delete <sources> <destination>` (with `--exclude
+   `rsync -aEv --delete <sources> <destination>` (with `--exclude
    <pattern>` per exclude entry).
 3. WHEN the spec's `kind` is `RESTIC` THE SYSTEM SHALL invoke
    `restic --repo <destination> --password-file=/dev/stdin backup
@@ -153,7 +153,7 @@ recovered.
    `elevated=True`. The `<backup_path>` is resolved by parsing
    `tmutil listbackups`; the most-recent snapshot is the default.
 2. WHEN the spec's `kind` is `RSYNC` THE SYSTEM SHALL invoke
-   `rsync -aAXv --delete <destination> <target>` (reverse direction).
+   `rsync -aEv --delete <destination> <target>` (reverse direction).
 3. WHEN the spec's `kind` is `RESTIC` THE SYSTEM SHALL invoke
    `restic --repo <destination> --password-file=/dev/stdin restore
    latest --target <target>` and forward the passphrase via stdin.

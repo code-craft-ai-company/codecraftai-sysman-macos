@@ -52,8 +52,9 @@ Unchecked items (`[ ]`) identify out-of-scope or follow-up work.
   - `security find-certificate -a -p <keychain>` PEM-block split.
 
 - [x] 15. Implement `export_certificate`:
-  - PEM via `security export ... -t certs -f pemseq`.
-  - PKCS#12 via `security export ... -t identities -f pkcs12`.
+  - PEM via `security find-certificate -c <alias> -p` + `tee` (MYT-284).
+  - PKCS#12 via `openssl pkcs12 -export ... -passout stdin` from the
+    alias's stored cert/key (MYT-284).
   - Idempotent via `cmp -s`.
   - Passphrase on stdin.
 

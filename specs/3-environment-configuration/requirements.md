@@ -221,7 +221,9 @@ system domain is accepted.
 3. WHEN `elevated=True` AND the user-scope target matches the current user
    THE SYSTEM SHALL pass `elevated=False`.
 4. WHEN `elevated=False` THE SYSTEM SHALL pass `elevated=False` everywhere.
-5. WHEN performing reads THE SYSTEM SHALL NEVER pass `elevated=True`.
+5. WHEN performing read verbs THE SYSTEM SHALL NEVER pass `elevated=True`.
+   The `cat` of a zshenv file inside a write verb runs with that
+   write's elevation (D38, MYT-191).
 
 ---
 

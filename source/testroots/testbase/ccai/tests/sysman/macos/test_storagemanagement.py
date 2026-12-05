@@ -294,7 +294,9 @@ def test_list_volumes_parses_output():
 def test_create_volume_invokes_diskutil():
     """
         create_volume dispatches ``diskutil apfs addVolume <container>
-        <fs> <name> -size <bytes>B`` with elevation when configured.
+        <fs> <name> -quota <bytes>B`` with elevation when configured
+        (MYT-638: diskutil(8) addVolume has -quota / -reserve, no
+        -size).
     """
     runner = _MockCommandRunner(
         default_result=RunResult(exit_code=0, stdout="", stderr=""),
@@ -324,7 +326,7 @@ def test_create_volume_invokes_diskutil():
         [
             "diskutil", "apfs", "addVolume",
             "disk1", "apfs", "Data",
-            "-size", "50000000000B",
+            "-quota", "50000000000B",
         ],
     )
     testbase.assert_equal(write_calls[0]["elevated"], True)
@@ -479,8 +481,10 @@ def test_delete_volume_skipped_when_absent():
 
 def test_resize_volume_invokes_resizecontainer():
     """
-        resize_volume on an APFS volume dispatches ``diskutil apfs
-        resizeContainer <container> <bytes>B``.
+        MYT-192: resize_volume on an APFS volume no longer dispatches
+        ``diskutil apfs resizeContainer`` (that resizes the whole
+        container, every sibling volume included); it returns FAILED
+        naming resize_container and runs no write.
     """
     runner = _MockCommandRunner(
         default_result=RunResult(exit_code=0, stdout="", stderr=""),
@@ -513,59 +517,57 @@ def test_resize_volume_invokes_resizecontainer():
         volume_id="disk1s2", size_bytes=100_000_000_000,
     )
 
-    testbase.assert_equal(result.status, MacosStorageActionStatus.SUCCESS)
+    testbase.assert_equal(result.status, MacosStorageActionStatus.FAILED)
+    testbase.assert_true("resize_container" in result.message)
+    testbase.assert_equal(result.pool, "disk1")
     write_calls = [
         c for c in runner.calls
         if c["args"][:3] == ["diskutil", "apfs", "resizeContainer"]
+        or c["args"][:2] == ["diskutil", "resizeVolume"]
     ]
-    testbase.assert_equal(len(write_calls), 1)
-    testbase.assert_equal(
-        write_calls[0]["args"],
-        [
-            "diskutil", "apfs", "resizeContainer",
-            "disk1", "100000000000B",
-        ],
-    )
+    testbase.assert_equal(write_calls, [])
     return
 
 
 def test_resize_volume_skipped_when_size_matches():
     """
-        resize_volume returns SKIPPED when the current size matches.
+        resize_volume on an HFS+ volume returns SKIPPED when the
+        current size matches (MYT-192: only non-APFS volumes are
+        resized by this verb).
     """
     runner = _MockCommandRunner()
-    _seed_apfs_list(
+    _seed_apfs_list(runner=runner, payload={"Containers": []})
+    _seed_diskutil_list(
         runner=runner,
         payload={
-            "Containers": [
+            "AllDisksAndPartitions": [
                 {
-                    "ContainerReference": "disk1",
-                    "Volumes": [
+                    "DeviceIdentifier": "disk4",
+                    "Partitions": [
                         {
-                            "DeviceIdentifier": "disk1s2",
-                            "Name": "Data",
-                            "CapacityCeiling": 50_000_000_000,
-                            "FilesystemType": "apfs",
+                            "DeviceIdentifier": "disk4s2",
+                            "Content": "Apple_HFS",
+                            "Size": 50_000_000_000,
+                            "VolumeName": "Legacy",
                         },
                     ],
-                    "PhysicalStores": [],
                 },
             ],
         },
     )
-    _seed_diskutil_list(runner=runner, payload={"AllDisksAndPartitions": []})
     manager = MacosStorageManager(
         runner=runner,
         config=MacosStorageManagerConfig(elevated=True),
     )
     result = manager.resize_volume(
-        volume_id="disk1s2", size_bytes=50_000_000_000,
+        volume_id="disk4s2", size_bytes=50_000_000_000,
     )
 
     testbase.assert_equal(result.status, MacosStorageActionStatus.SKIPPED)
     write_calls = [
         c for c in runner.calls
-        if c["args"][:3] == ["diskutil", "apfs", "resizeContainer"]
+        if c["args"][:2] == ["diskutil", "resizeVolume"]
+        or c["args"][:3] == ["diskutil", "apfs", "resizeContainer"]
     ]
     testbase.assert_equal(write_calls, [])
     return
@@ -579,13 +581,13 @@ def test_resize_volume_skipped_when_size_matches():
 def test_create_pool_invokes_diskutil_createcontainer():
     """
         create_pool dispatches ``diskutil apfs createContainer
-        <disks...>``.
+        <disk>`` (MYT-638: one device, diskutil(8)).
     """
     runner = _MockCommandRunner(
         default_result=RunResult(exit_code=0, stdout="", stderr=""),
     )
     _seed_apfs_list(runner=runner, payload={"Containers": []})
-    spec = MacosPoolSpec(name="primary-data", disks=["disk2", "disk3"])
+    spec = MacosPoolSpec(name="primary-data", disks=["disk2"])
     manager = MacosStorageManager(
         runner=runner,
         config=MacosStorageManagerConfig(elevated=True),
@@ -600,7 +602,7 @@ def test_create_pool_invokes_diskutil_createcontainer():
     testbase.assert_equal(len(write_calls), 1)
     testbase.assert_equal(
         write_calls[0]["args"],
-        ["diskutil", "apfs", "createContainer", "disk2", "disk3"],
+        ["diskutil", "apfs", "createContainer", "disk2"],
     )
     testbase.assert_equal(write_calls[0]["elevated"], True)
     return
@@ -643,23 +645,12 @@ def test_delete_pool_invokes_diskutil_deletecontainer():
 
 def test_add_to_pool_invokes_resizecontainer_with_zero():
     """
-        add_to_pool dispatches ``diskutil apfs resizeContainer <pool>
-        0 <new-disk>``.
+        MYT-638: add_to_pool returns FAILED "not supported on APFS"
+        and runs nothing (the tokens after the resizeContainer size
+        are partition triplets, not a store to add; diskutil(8)).
     """
     runner = _MockCommandRunner(
         default_result=RunResult(exit_code=0, stdout="", stderr=""),
-    )
-    _seed_apfs_list(
-        runner=runner,
-        payload={
-            "Containers": [
-                {
-                    "ContainerReference": "disk1",
-                    "Volumes": [],
-                    "PhysicalStores": [{"DeviceIdentifier": "disk2s2"}],
-                },
-            ],
-        },
     )
     manager = MacosStorageManager(
         runner=runner,
@@ -667,44 +658,21 @@ def test_add_to_pool_invokes_resizecontainer_with_zero():
     )
     result = manager.add_to_pool(pool_name="disk1", disk_id="disk3")
 
-    testbase.assert_equal(result.status, MacosStorageActionStatus.SUCCESS)
-    write_calls = [
-        c for c in runner.calls
-        if (
-            c["args"][:3] == ["diskutil", "apfs", "resizeContainer"]
-            and "-none" not in c["args"]
-        )
-    ]
-    testbase.assert_equal(len(write_calls), 1)
-    testbase.assert_equal(
-        write_calls[0]["args"],
-        ["diskutil", "apfs", "resizeContainer", "disk1", "0", "disk3"],
-    )
+    testbase.assert_equal(result.status, MacosStorageActionStatus.FAILED)
+    testbase.assert_true("not supported on APFS" in result.message)
+    testbase.assert_equal(result.pool, "disk1")
+    testbase.assert_equal(result.target, "disk3")
+    testbase.assert_equal(runner.calls, [])
     return
 
 
 def test_remove_from_pool_invokes_resizecontainer_with_none():
     """
-        remove_from_pool dispatches ``diskutil apfs resizeContainer
-        <pool> 0 -none <disk>`` and surfaces a data-loss advisory on
-        success.
+        MYT-638: remove_from_pool returns FAILED "not supported on
+        APFS" and runs nothing (no ``resizeContainer ... -none``).
     """
     runner = _MockCommandRunner(
         default_result=RunResult(exit_code=0, stdout="", stderr=""),
-    )
-    _seed_apfs_list(
-        runner=runner,
-        payload={
-            "Containers": [
-                {
-                    "ContainerReference": "disk1",
-                    "Volumes": [],
-                    "PhysicalStores": [
-                        {"DeviceIdentifier": "disk2s2"},
-                    ],
-                },
-            ],
-        },
     )
     manager = MacosStorageManager(
         runner=runner,
@@ -712,24 +680,9 @@ def test_remove_from_pool_invokes_resizecontainer_with_none():
     )
     result = manager.remove_from_pool(pool_name="disk1", disk_id="disk2")
 
-    testbase.assert_equal(result.status, MacosStorageActionStatus.SUCCESS)
-    write_calls = [
-        c for c in runner.calls
-        if (
-            c["args"][:3] == ["diskutil", "apfs", "resizeContainer"]
-            and "-none" in c["args"]
-        )
-    ]
-    testbase.assert_equal(len(write_calls), 1)
-    testbase.assert_equal(
-        write_calls[0]["args"],
-        [
-            "diskutil", "apfs", "resizeContainer",
-            "disk1", "0", "-none", "disk2",
-        ],
-    )
-    testbase.assert_true(result.message is not None)
-    testbase.assert_true("wiped" in result.message)
+    testbase.assert_equal(result.status, MacosStorageActionStatus.FAILED)
+    testbase.assert_true("not supported on APFS" in result.message)
+    testbase.assert_equal(runner.calls, [])
     return
 
 
@@ -956,3 +909,183 @@ def test_disk_in_apfs_container_matches_by_partition_root():
         False,
     )
     return
+
+
+# ----------------------------------------------------------------------
+# MYT-192 / MYT-638 (D38): resize_container, quota, single-device pools
+# ----------------------------------------------------------------------
+
+
+def _container_payload(*, ceiling: int) -> dict:
+    rtnval = {
+        "Containers": [
+            {
+                "ContainerReference": "disk1",
+                "CapacityCeiling": ceiling,
+                "CapacityFree": 10_000_000_000,
+                "Volumes": [
+                    {
+                        "DeviceIdentifier": "disk1s1",
+                        "Name": "Macintosh HD",
+                        "CapacityInUse": 20_000_000_000,
+                        "CapacityQuota": 0,
+                        "CapacityReserve": 0,
+                    },
+                    {
+                        "DeviceIdentifier": "disk1s2",
+                        "Name": "Data",
+                        "CapacityInUse": 1_000_000,
+                        "CapacityQuota": 50_000_000_000,
+                        "CapacityReserve": 0,
+                    },
+                ],
+                "PhysicalStores": [{"DeviceIdentifier": "disk0s2"}],
+            },
+        ],
+    }
+    return rtnval
+
+
+def test_resize_container_invokes_resizecontainer():
+    """
+        MYT-192: resize_container dispatches ``diskutil apfs
+        resizeContainer <container> <bytes>B`` with elevation and a
+        shared-space advisory.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    _seed_apfs_list(runner=runner, payload=_container_payload(
+        ceiling=500_000_000_000,
+    ))
+    manager = MacosStorageManager(
+        runner=runner, config=MacosStorageManagerConfig(elevated=True),
+    )
+    result = manager.resize_container(
+        container_id="disk1", size_bytes=400_000_000_000,
+    )
+
+    testbase.assert_equal(result.status, MacosStorageActionStatus.SUCCESS)
+    write_calls = [
+        c for c in runner.calls
+        if c["args"][:3] == ["diskutil", "apfs", "resizeContainer"]
+    ]
+    testbase.assert_equal(
+        write_calls[0]["args"],
+        ["diskutil", "apfs", "resizeContainer", "disk1", "400000000000B"],
+    )
+    testbase.assert_equal(write_calls[0]["elevated"], True)
+    testbase.assert_true("every volume" in result.message)
+    return
+
+
+def test_resize_container_skips_matching_size_and_fails_unknown():
+    """
+        MYT-192: resize_container is SKIPPED when the container's
+        CapacityCeiling already matches, and FAILED for an unknown
+        container; ``0`` (grow to fill) is passed through as ``0``.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    _seed_apfs_list(runner=runner, payload=_container_payload(
+        ceiling=500_000_000_000,
+    ))
+    manager = MacosStorageManager(
+        runner=runner, config=MacosStorageManagerConfig(elevated=True),
+    )
+    skipped = manager.resize_container(
+        container_id="disk1", size_bytes=500_000_000_000,
+    )
+    missing = manager.resize_container(
+        container_id="disk9", size_bytes=500_000_000_000,
+    )
+    filled = manager.resize_container(container_id="disk1", size_bytes=0)
+
+    testbase.assert_equal(skipped.status, MacosStorageActionStatus.SKIPPED)
+    testbase.assert_equal(missing.status, MacosStorageActionStatus.FAILED)
+    testbase.assert_equal(filled.status, MacosStorageActionStatus.SUCCESS)
+    write_calls = [
+        c["args"] for c in runner.calls
+        if c["args"][:3] == ["diskutil", "apfs", "resizeContainer"]
+    ]
+    testbase.assert_equal(
+        write_calls, [["diskutil", "apfs", "resizeContainer", "disk1", "0"]],
+    )
+    return
+
+
+def test_volume_size_is_the_capacity_quota():
+    """
+        MYT-638: a volume's size comes from ``CapacityQuota`` (the
+        container's ``CapacityCeiling`` is not a volume size), so a
+        repeated create_volume with the same quota is SKIPPED.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    _seed_apfs_list(runner=runner, payload=_container_payload(
+        ceiling=500_000_000_000,
+    ))
+    _seed_diskutil_list(runner=runner, payload={"AllDisksAndPartitions": []})
+    manager = MacosStorageManager(
+        runner=runner, config=MacosStorageManagerConfig(elevated=True),
+    )
+    volumes = manager.list_volumes()
+    sizes = {volume.id: volume.size_bytes for volume in volumes}
+    testbase.assert_equal(sizes, {"disk1s1": 0, "disk1s2": 50_000_000_000})
+
+    result = manager.create_volume(spec=MacosVolumeSpec(
+        name="Data", pool="disk1", size_bytes=50_000_000_000,
+    ))
+    testbase.assert_equal(result.status, MacosStorageActionStatus.SKIPPED)
+    return
+
+
+def test_create_volume_without_size_has_no_quota():
+    """
+        MYT-638: ``size_bytes=0`` creates the volume without
+        ``-quota``.
+    """
+    runner = _MockCommandRunner(
+        default_result=RunResult(exit_code=0, stdout="", stderr=""),
+    )
+    _seed_apfs_list(runner=runner, payload={"Containers": []})
+    _seed_diskutil_list(runner=runner, payload={"AllDisksAndPartitions": []})
+    manager = MacosStorageManager(
+        runner=runner, config=MacosStorageManagerConfig(elevated=True),
+    )
+    manager.create_volume(spec=MacosVolumeSpec(
+        name="Scratch", pool="disk1", size_bytes=0,
+    ))
+    write_calls = [
+        c["args"] for c in runner.calls
+        if c["args"][:3] == ["diskutil", "apfs", "addVolume"]
+    ]
+    testbase.assert_equal(
+        write_calls,
+        [["diskutil", "apfs", "addVolume", "disk1", "apfs", "Scratch"]],
+    )
+    return
+
+
+def test_create_pool_refuses_more_than_one_disk():
+    """
+        MYT-638: diskutil(8) createContainer takes one device; a spec
+        with two disks (or none) returns FAILED and runs nothing.
+    """
+    for disks in [["disk2", "disk3"], []]:
+        runner = _MockCommandRunner(
+            default_result=RunResult(exit_code=0, stdout="", stderr=""),
+        )
+        manager = MacosStorageManager(
+            runner=runner, config=MacosStorageManagerConfig(elevated=True),
+        )
+        result = manager.create_pool(
+            spec=MacosPoolSpec(name="data", disks=disks),
+        )
+        testbase.assert_equal(result.status, MacosStorageActionStatus.FAILED)
+        testbase.assert_true("exactly one device" in result.message)
+        testbase.assert_equal(runner.calls, [])
+    return
+

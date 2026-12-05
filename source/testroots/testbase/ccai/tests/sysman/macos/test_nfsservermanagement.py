@@ -560,8 +560,8 @@ def test_writes_elevate():
 
 def test_reads_never_elevate():
     """
-        Read verbs and the ``cat`` / ``showmount`` probes used inside
-        write paths never elevate.
+        Read verbs (and their ``cat`` / ``showmount`` calls) never
+        elevate (D38: only the read that feeds a write elevates).
     """
     runner = _MockCommandRunner()
     runner.default_result = _ok()
@@ -779,4 +779,74 @@ def test_export_status_dataclass_shape():
     testbase.assert_equal(status.is_active, False)
     testbase.assert_equal(status.client_count, 0)
     testbase.assert_equal(status.flags, [])
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-191: the exports file is never rewritten from a failed read
+# ----------------------------------------------------------------------
+
+
+def test_export_verbs_fail_when_the_exports_file_cannot_be_read():
+    """
+        MYT-191: add_export / remove_export / set_export_options do
+        not rewrite or skip an exports file whose content could not be
+        read.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = _ok()
+    runner.results[("cat", _EXPORTS_PATH)] = _fail(
+        stderr="cat: {}: Permission denied".format(_EXPORTS_PATH),
+    )
+
+    config = MacosNfsManagerConfig(elevated=True)
+    manager = MacosNfsServerManager(runner=runner, config=config)
+
+    added = manager.add_export(spec=_make_spec(path="/Users/Shared/share"))
+    removed = manager.remove_export(path="/Users/Shared/share")
+    changed = manager.set_export_options(
+        path="/Users/Shared/share", options=["ro"],
+    )
+
+    for result in [added, removed, changed]:
+        testbase.assert_equal(result.status, MacosNfsActionStatus.FAILED)
+        testbase.assert_equal(result.command, ["cat", _EXPORTS_PATH])
+        testbase.assert_equal(result.path, "/Users/Shared/share")
+        testbase.assert_true("Permission denied" in result.stderr)
+
+    changing_calls = [
+        call for call in runner.calls
+        if call["args"][0] == "tee" or call["args"] == ["nfsd", "update"]
+    ]
+    testbase.assert_equal(changing_calls, [])
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-191 (D38): the read that feeds a write uses the write's elevation
+# ----------------------------------------------------------------------
+
+def test_export_writes_read_the_exports_file_with_the_write_elevation():
+    """
+        MYT-191: the ``cat`` of the exports file inside add_export /
+        remove_export / set_export_options runs with
+        ``config.elevated``.
+    """
+    for elevated in [True, False]:
+        runner = _MockCommandRunner()
+        runner.default_result = _ok()
+        _seed_cat(runner, path=_EXPORTS_PATH, body="")
+        manager = MacosNfsServerManager(
+            runner=runner, config=MacosNfsManagerConfig(elevated=elevated),
+        )
+        manager.add_export(spec=_make_spec(path="/Users/Shared/share"))
+        manager.remove_export(path="/Users/Shared/share")
+        manager.set_export_options(
+            path="/Users/Shared/share", options=["ro"],
+        )
+
+        cat_calls = [c for c in runner.calls if c["args"][0] == "cat"]
+        testbase.assert_equal(len(cat_calls), 3)
+        for call in cat_calls:
+            testbase.assert_equal(call["elevated"], elevated)
     return

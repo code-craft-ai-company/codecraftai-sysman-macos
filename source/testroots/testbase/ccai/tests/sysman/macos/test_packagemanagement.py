@@ -727,3 +727,82 @@ def test_list_installed_raises_on_formula_listing_failure():
         raised = True
     testbase.assert_true(raised)
     return
+
+
+# ----------------------------------------------------------------------
+# MYT-875: a cask is named by its token, not by its display-name list
+# ----------------------------------------------------------------------
+
+
+def _brew_info_cask_json(*, installed: str) -> str:
+    """
+        Build a ``brew info --json=v2`` payload for a cask: ``name`` is
+        a list of display names and ``token`` is the identifier.
+
+        :param installed: JSON text of the ``installed`` field (a quoted
+                          version string, or ``null``).
+    """
+    rtnval = (
+        '{"formulae": [], "casks": [{'
+        '"token": "firefox",'
+        ' "full_token": "firefox",'
+        ' "name": ["Mozilla Firefox"],'
+        ' "desc": "Web browser",'
+        ' "homepage": "https://www.mozilla.org/firefox/",'
+        ' "version": "130.0",'
+        ' "installed": ' + installed +
+        '}]}'
+    )
+    return rtnval
+
+
+def test_get_package_info_names_a_cask_by_its_token():
+    """
+        MYT-875: for a cask ``info.name`` is the token string, and the
+        installed version comes from the string ``installed`` field.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("brew", "info", "--json=v2", "firefox")] = RunResult(
+        exit_code=0,
+        stdout=_brew_info_cask_json(installed='"129.0.2"'),
+        stderr="",
+    )
+    manager = MacosPackageManager(
+        runner=runner,
+        config=MacosPackageManagerConfig(),
+    )
+    info = manager.get_package_info(
+        name="firefox", kind=MacosPackageKind.CASK,
+    )
+
+    testbase.assert_true(info is not None)
+    testbase.assert_equal(info.name, "firefox")
+    testbase.assert_equal(info.kind, MacosPackageKind.CASK)
+    testbase.assert_equal(info.version, "129.0.2")
+    testbase.assert_equal(info.description, "Web browser")
+    return
+
+
+def test_get_package_info_cask_not_installed_reports_latest_version():
+    """
+        MYT-875: a cask whose ``installed`` field is ``null`` reports
+        the cask's current ``version``.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("brew", "info", "--json=v2", "firefox")] = RunResult(
+        exit_code=0,
+        stdout=_brew_info_cask_json(installed="null"),
+        stderr="",
+    )
+    manager = MacosPackageManager(
+        runner=runner,
+        config=MacosPackageManagerConfig(),
+    )
+    info = manager.get_package_info(
+        name="firefox", kind=MacosPackageKind.CASK,
+    )
+
+    testbase.assert_true(info is not None)
+    testbase.assert_equal(info.name, "firefox")
+    testbase.assert_equal(info.version, "130.0")
+    return

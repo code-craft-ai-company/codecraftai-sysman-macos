@@ -59,10 +59,11 @@ that the host trusts certificates issued under that CA.
    block THE SYSTEM SHALL return `status=FAILED` and SHALL NOT
    invoke `security add-trusted-cert`.
 5. WHEN the SHA-256 fingerprint of the supplied certificate matches
-   one already present in the keychain (probed via
-   `security find-certificate -Z <fingerprint> <keychain>`) THE
-   SYSTEM SHALL return `status=SKIPPED` with `fingerprint`
-   populated.
+   one already present in the keychain (probed by listing
+   `security find-certificate -a -p <keychain>` and comparing each
+   PEM's SHA-256 in Python, MYT-190; security(1) `-Z` only prints
+   hashes and takes no value) THE SYSTEM SHALL return
+   `status=SKIPPED` with `fingerprint` populated.
 6. WHEN `dry_run=True` THE SYSTEM SHALL return `status=DRY_RUN` with
    `command=["security", "add-trusted-cert", ...]` and SHALL NOT
    invoke the runner.
@@ -139,8 +140,9 @@ so that I can make decisions about replacement or expiration.
 #### Acceptance Criteria
 
 1. WHEN the coordinator calls `get_cert_details(fingerprint)` THE
-   SYSTEM SHALL search every supported keychain via
-   `security find-certificate -Z <fingerprint> -p <keychain>`.
+   SYSTEM SHALL list every supported keychain with
+   `security find-certificate -a -p <keychain>` and select the PEM
+   whose SHA-256 equals the fingerprint (MYT-190).
 2. WHEN no keychain returns a match THE SYSTEM SHALL return `None`.
 3. WHEN a match is found THE SYSTEM SHALL pipe the resulting PEM
    through `openssl x509 -text` and return a populated

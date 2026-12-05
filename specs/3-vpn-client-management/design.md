@@ -91,7 +91,7 @@ Extends `VPNClientManagerConfig`:
 | `tailscale_plist_path` | `str` | `"/Library/LaunchDaemons/com.tailscale.tailscaled.plist"` | launchd plist |
 | `twingate_plist_path` | `str` | `"/Library/LaunchDaemons/com.twingate.connector.plist"` | launchd plist |
 | `twingate_config_path` | `str` | `"/Library/Application Support/Twingate/connector.conf"` | Twingate config |
-| `pkg_cache_dir` | `str` | `"/var/tmp/ccai/vpn-pkgs"` | Where downloaded `.pkg` files are staged |
+| `pkg_cache_dir` | `str` | `"/var/tmp"` | Parent of the private per-install staging directory created with `mktemp -d <pkg_cache_dir>/ccai-vpn-pkg.XXXXXXXX` (MYT-024); must be root-owned or sticky |
 
 ### `InstallSource` (enum)
 
@@ -132,8 +132,15 @@ MacosVPNClientQueryError = VPNClientQueryError
 | Step | Command |
 |---|---|
 | Homebrew install | `brew install tailscale[@<version>]` (no elevation) |
-| PKG download | `curl -fsSL -o <pkg_cache_dir>/<name>.pkg <url>` (no elevation; runner-side path validated) |
-| PKG install | `installer -pkg <pkg_cache_dir>/<name>.pkg -target /` (elevated) |
+| PKG staging | `mktemp -d <pkg_cache_dir>/ccai-vpn-pkg.XXXXXXXX` (write elevation; mktemp(1) creates the directory mode 0700 for the running account) -> `<dir>` |
+| PKG download | `curl -fsSL -o <dir>/<name>.pkg <url>` (write elevation, so it can write into the private directory) |
+| PKG signature | `pkgutil --check-signature <dir>/<name>.pkg` (write elevation: a probe feeding a write, D38) |
+| PKG install | `installer -pkg <dir>/<name>.pkg -target /` (elevated) |
+| PKG cleanup | `rm -rf <dir>` (write elevation; after the install, a refused signature or a failed download) |
+
+Dry-run and SKIPPED results show the installer argv with the template
+(`<pkg_cache_dir>/ccai-vpn-pkg.XXXXXXXX/<name>.pkg`) because the staging
+directory does not exist yet.
 
 ### Configuration
 

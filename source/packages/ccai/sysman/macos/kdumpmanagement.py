@@ -301,6 +301,34 @@ class MacosKdumpManager(BaseFeatureManager):
     status_class = MacosKdumpActionStatus
     feature_name = "kdump-management"
 
+    def __init__(
+        self,
+        runner,
+        config: Optional[MacosKdumpManagerConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every dispatch.
+            :param config: Manager configuration.  Defaults to a fresh
+                           :class:`MacosKdumpManagerConfig`.
+                           A plain :class:`FeatureConfig` is accepted
+                           as well: its ``dry_run`` and ``elevated``
+                           flags are carried over to a typed config
+                           holding the feature defaults.
+        """
+        if config is None:
+            config = MacosKdumpManagerConfig()
+        elif (
+            isinstance(config, FeatureConfig)
+            and not isinstance(config, MacosKdumpManagerConfig)
+        ):
+            config = MacosKdumpManagerConfig(
+                dry_run=config.dry_run,
+                elevated=config.elevated,
+            )
+
+        super().__init__(runner=runner, config=config)
+        return
+
     # ------------------------------------------------------------------
     # Write verbs (most return FAILED on macOS)
     # ------------------------------------------------------------------

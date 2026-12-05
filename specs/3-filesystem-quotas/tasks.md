@@ -75,8 +75,8 @@ implementation in `codecraftai-sysman-macos`.
   - `_detect_fstype`
   - APFS gate → FAILED
   - Probe `get_user_quota`; SKIPPED on match
-  - Dispatch `setquota -u <user> <soft_kb> <hard_kb> 0 0
-    <mountpoint>`
+  - Write via `env EDITOR=<private dir>/editor edquota -u <user>`
+    (MYT-633; no `setquota` on macOS)
   - _Requirements: 4, 12.3_
 
 - [ ] 16. Implement `set_group_quota(...)` mirroring `-g`
@@ -104,9 +104,9 @@ implementation in `codecraftai-sysman-macos`.
 
 - [ ] 20. Implement `get_quota_status(mountpoint)`:
   - `_best_effort_fstype`; APFS → return disabled status
-  - Dispatch `quotaon -p <mountpoint>` (no elevation)
-  - Non-zero → raise `MacosQuotaQueryError`
-  - Parse user/group on/off lines
+  - Probe `test -f <mountpoint>/.quota.ops.user|group` (no
+    elevation; MYT-633: quotaon has no `-p`)
+  - Exit > 1 → raise `MacosQuotaQueryError`
   - _Requirements: 9_
 
 ## Parsers
@@ -135,12 +135,12 @@ implementation in `codecraftai-sysman-macos`.
 
 - [ ] 29. Test `disable_quotas` invokes `quotaoff -ug`
 
-- [ ] 30. Test `set_user_quota` invokes `setquota -u ...`
+- [ ] 30. Test `set_user_quota` invokes `edquota -u ...` via the EDITOR script
 
 - [ ] 31. Test `set_user_quota` returns SKIPPED when current
   matches
 
-- [ ] 32. Test `set_group_quota` invokes `setquota -g ...`
+- [ ] 32. Test `set_group_quota` invokes `edquota -g ...`
 
 - [ ] 33. Test `get_user_quota` parses `quota -u` output;
   None for unknown
@@ -149,7 +149,7 @@ implementation in `codecraftai-sysman-macos`.
 
 - [ ] 35. Test `list_quotas` parses `repquota -ug`
 
-- [ ] 36. Test `get_quota_status` parses `quotaon -p`
+- [ ] 36. Test `get_quota_status` probes the `.quota.ops.*` files
 
 - [ ] 37. Test writes pass `elevated=True` when configured
 

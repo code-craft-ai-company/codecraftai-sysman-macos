@@ -21,12 +21,12 @@
     | ``delete_backup_job`` | ``rm -f <job-path>`` +                     | ``rm -f <job-path>``                       | ``rm -f <job-path>``                       |
     |                       | ``tmutil removedestination <dst>``         |                                            |                                            |
     +-----------------------+--------------------------------------------+--------------------------------------------+--------------------------------------------+
-    | ``run_backup_now``    | ``tmutil startbackup --auto``              | ``rsync -aAXv --delete <src> <dst>``       | ``restic backup``                          |
+    | ``run_backup_now``    | ``tmutil startbackup --auto``              | ``rsync -aEv --delete <src> <dst>``        | ``restic backup``                          |
     +-----------------------+--------------------------------------------+--------------------------------------------+--------------------------------------------+
     | ``list_backups``      | ``ls -1`` + ``cat`` +                      | ``ls -1`` + ``cat``                        | ``ls -1`` + ``cat``                        |
     |                       | ``tmutil listbackups``                     |                                            |                                            |
     +-----------------------+--------------------------------------------+--------------------------------------------+--------------------------------------------+
-    | ``restore_from_backup``| ``tmutil restore <bp> <target>``          | ``rsync -aAXv --delete <dst> <target>``    | ``restic restore latest --target <target>``|
+    | ``restore_from_backup``| ``tmutil restore <bp> <target>``          | ``rsync -aEv --delete <dst> <target>``     | ``restic restore latest --target <target>``|
     +-----------------------+--------------------------------------------+--------------------------------------------+--------------------------------------------+
     | ``verify_backup``     | ``tmutil compare``                         | best-effort ``rsync --checksum``           | ``restic check``                           |
     +-----------------------+--------------------------------------------+--------------------------------------------+--------------------------------------------+
@@ -73,7 +73,7 @@
 import json
 import os
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
 from typing import Optional
 
@@ -124,7 +124,7 @@ class MacosBackupKind(Enum):
         +===============+========================================+
         | ``TIME_MACHINE``| Apple Time Machine via ``tmutil``    |
         +---------------+----------------------------------------+
-        | ``RSYNC``     | ``rsync -aAXv --delete`` mirror        |
+        | ``RSYNC``     | ``rsync -aEv --delete`` mirror         |
         +---------------+----------------------------------------+
         | ``RESTIC``    | ``restic`` deduplicating snapshot      |
         +---------------+----------------------------------------+
@@ -154,9 +154,19 @@ class MacosBackupManagerConfig(FeatureConfig):
         :param job_dir: Directory holding persisted job specs.
                         Defaults to
                         ``/var/db/ccai/backups/jobs``.
+        :param encryption_passphrase: Repository passphrase used by
+                                      the ``RESTIC`` backend at run
+                                      time when the verb is not given
+                                      one explicitly.  The persisted
+                                      job spec never carries the
+                                      passphrase (it is redacted), so
+                                      it must be supplied here or on
+                                      the verb.  Excluded from
+                                      ``repr``.
     """
     default_kind: MacosBackupKind = MacosBackupKind.TIME_MACHINE
     job_dir: str = _DEFAULT_JOB_DIR
+    encryption_passphrase: Optional[str] = field(default=None, repr=False)
 
 
 @dataclass
@@ -553,11 +563,20 @@ class MacosBackupRestoreManager(BaseFeatureManager):
     def run_backup_now(
         self,
         job_id: str,
+        *,
+        encryption_passphrase: Optional[str] = None,
     ) -> MacosBackupActionResult:
         """
             Dispatch a backup run for an already-persisted job.
 
             :param job_id: The job identifier to run.
+            :param encryption_passphrase: Repository passphrase for an
+                                          encrypted ``RESTIC`` job.  The
+                                          persisted spec only holds a
+                                          redaction sentinel, so the
+                                          passphrase is supplied here or
+                                          through
+                                          ``config.encryption_passphrase``.
 
             :returns: The :class:`MacosBackupActionResult`.
         """
@@ -565,6 +584,7 @@ class MacosBackupRestoreManager(BaseFeatureManager):
             job_id=job_id,
             mode=_MODE_RUN,
             target=None,
+            encryption_passphrase=encryption_passphrase,
         )
         return rtnval
 
@@ -572,12 +592,17 @@ class MacosBackupRestoreManager(BaseFeatureManager):
         self,
         job_id: str,
         target: str,
+        *,
+        encryption_passphrase: Optional[str] = None,
     ) -> MacosBackupActionResult:
         """
             Restore from a previously-taken backup.
 
             :param job_id: The job identifier to restore from.
             :param target: The on-disk target / restore root.
+            :param encryption_passphrase: Repository passphrase for an
+                                          encrypted ``RESTIC`` job; see
+                                          :meth:`run_backup_now`.
 
             :returns: The :class:`MacosBackupActionResult`.
         """
@@ -585,17 +610,23 @@ class MacosBackupRestoreManager(BaseFeatureManager):
             job_id=job_id,
             mode=_MODE_RESTORE,
             target=target,
+            encryption_passphrase=encryption_passphrase,
         )
         return rtnval
 
     def verify_backup(
         self,
         job_id: str,
+        *,
+        encryption_passphrase: Optional[str] = None,
     ) -> MacosBackupActionResult:
         """
             Verify a backup's integrity.
 
             :param job_id: The job identifier to verify.
+            :param encryption_passphrase: Repository passphrase for an
+                                          encrypted ``RESTIC`` job; see
+                                          :meth:`run_backup_now`.
 
             :returns: The :class:`MacosBackupActionResult`.
         """
@@ -603,6 +634,7 @@ class MacosBackupRestoreManager(BaseFeatureManager):
             job_id=job_id,
             mode=_MODE_VERIFY,
             target=None,
+            encryption_passphrase=encryption_passphrase,
         )
         return rtnval
 
@@ -738,6 +770,7 @@ class MacosBackupRestoreManager(BaseFeatureManager):
         job_id: str,
         mode: str,
         target: Optional[str],
+        encryption_passphrase: Optional[str] = None,
     ) -> MacosBackupActionResult:
         """
             Shared dispatch path for ``run_backup_now``,
@@ -747,6 +780,8 @@ class MacosBackupRestoreManager(BaseFeatureManager):
             :param mode: One of ``_MODE_RUN``, ``_MODE_RESTORE``,
                          ``_MODE_VERIFY``.
             :param target: The restore-target path.
+            :param encryption_passphrase: Runtime passphrase supplied
+                                          by the caller, or ``None``.
 
             :returns: The :class:`MacosBackupActionResult`.
         """
@@ -788,7 +823,10 @@ class MacosBackupRestoreManager(BaseFeatureManager):
             return failed
 
         spec.encryption_passphrase = (
-            self._resolve_runtime_passphrase(persisted=spec)
+            self._resolve_runtime_passphrase(
+                persisted=spec,
+                supplied=encryption_passphrase,
+            )
         )
 
         argv, stdin_payload = self._build_backend_command(
@@ -873,18 +911,36 @@ class MacosBackupRestoreManager(BaseFeatureManager):
         self,
         *,
         persisted: MacosBackupJobSpec,
+        supplied: Optional[str] = None,
     ) -> Optional[str]:
         """
             Resolve the runtime passphrase to forward to
             ``restic``.
 
+            The persisted spec never holds the real passphrase (it
+            is replaced by the redaction sentinel on write), so the
+            passphrase comes, in order of precedence, from:
+
+            1. the ``encryption_passphrase`` keyword of the verb;
+            2. ``config.encryption_passphrase``;
+            3. the persisted spec, only when an operator stored a
+               real (non-sentinel) value there.
+
             :param persisted: The deserialised on-disk spec.
+            :param supplied: The passphrase given to the verb.
 
             :returns: The runtime passphrase string, or
-                      ``None``.
+                      ``None`` when none is available.
         """
+        if supplied is not None and len(supplied) > 0:
+            rtnval: Optional[str] = supplied
+            return rtnval
+        configured = self._typed_config().encryption_passphrase
+        if configured is not None and len(configured) > 0:
+            rtnval = configured
+            return rtnval
         if persisted.encryption_passphrase is None:
-            rtnval: Optional[str] = None
+            rtnval = None
             return rtnval
         if persisted.encryption_passphrase == _REDACTION_SENTINEL:
             rtnval = None
@@ -1175,9 +1231,15 @@ def _build_rsync_argv(
 ) -> list:
     """
         Build the ``rsync`` argv for the requested mode.
+
+        MYT-630: the flags are ``-aEv``.  The rsync shipped with macOS
+        (rsync 2.6.9 and, on current releases, openrsync) has no
+        ``-A`` / ``-X``; Apple's rsync(1) documents ``-E``
+        (``--extended-attributes``) for extended attributes and
+        resource forks, and openrsync(1) accepts ``-E`` as well.
     """
     if mode == _MODE_RUN:
-        argv: list = [_RSYNC, "-aAXv", "--delete"]
+        argv: list = [_RSYNC, "-aEv", "--delete"]
         if spec.excludes is not None:
             for pattern in spec.excludes:
                 argv.append("--exclude")
@@ -1188,7 +1250,7 @@ def _build_rsync_argv(
         rtnval = argv
         return rtnval
     if mode == _MODE_RESTORE:
-        argv = [_RSYNC, "-aAXv", "--delete"]
+        argv = [_RSYNC, "-aEv", "--delete"]
         if spec.excludes is not None:
             for pattern in spec.excludes:
                 argv.append("--exclude")

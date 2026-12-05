@@ -54,7 +54,7 @@ injected `ICommandRunner`.
     - [x] `reload_zone` invokes `rndc reload`.
     - [x] `get_zone_status` parses `rndc zonestatus`.
     - [x] Writes elevate when configured.
-    - [x] Reads never elevate.
+    - [x] Read verbs never elevate.
     - [x] Failed command surfaces stderr.
     - [x] SOA serial increases on record changes.
     - [x] Record-line renderer emits priority for MX records.

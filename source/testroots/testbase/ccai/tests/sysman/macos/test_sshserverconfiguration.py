@@ -17,6 +17,8 @@ from ccai import testbase
 
 from ccai.interfaces.icommandrunner import RunResult
 
+from ccai.sysman.common.featurebase import FeatureConfig
+
 from ccai.sysman.macos.sshserverconfiguration import (
     MacosSshActionStatus,
     MacosSshMatchBlock,
@@ -742,4 +744,273 @@ def test_parser_handles_match_block_followed_by_eof():
     )
     testbase.assert_equal(blocks[0].criteria, "User git")
     testbase.assert_equal(blocks[0].settings["AllowTcpForwarding"], "yes")
+    return
+
+
+
+# ----------------------------------------------------------------------
+# MYT-484: the manager is usable with the default (omitted) config
+# ----------------------------------------------------------------------
+
+
+def test_default_config_is_the_typed_config():
+    """
+        MYT-484: constructing the manager without a config yields the
+        typed config, so feature-specific fields can be read.
+    """
+    manager = MacosSshServerConfigurationManager(runner=_MockCommandRunner())
+
+    testbase.assert_true(isinstance(manager.config, MacosSshServerConfigurationManagerConfig))
+    testbase.assert_equal(
+        manager.config.sshd_config_path, MacosSshServerConfigurationManagerConfig().sshd_config_path,
+    )
+    testbase.assert_equal(manager.config.dry_run, False)
+    testbase.assert_equal(manager.config.elevated, False)
+    return
+
+
+def test_plain_feature_config_is_promoted_to_the_typed_config():
+    """
+        MYT-484: a base ``FeatureConfig`` keeps its ``dry_run`` /
+        ``elevated`` flags and gains the feature defaults.
+    """
+    manager = MacosSshServerConfigurationManager(
+        runner=_MockCommandRunner(),
+        config=FeatureConfig(dry_run=True, elevated=True),
+    )
+
+    testbase.assert_true(isinstance(manager.config, MacosSshServerConfigurationManagerConfig))
+    testbase.assert_equal(manager.config.dry_run, True)
+    testbase.assert_equal(manager.config.elevated, True)
+    testbase.assert_equal(
+        manager.config.sshd_config_path, MacosSshServerConfigurationManagerConfig().sshd_config_path,
+    )
+    return
+
+
+def test_typed_config_is_kept_as_given():
+    """
+        MYT-484: a typed config passed by the caller is used as is.
+    """
+    config = MacosSshServerConfigurationManagerConfig(elevated=True)
+    manager = MacosSshServerConfigurationManager(runner=_MockCommandRunner(), config=config)
+
+    testbase.assert_true(manager.config is config)
+    return
+
+
+def test_get_sshd_setting_works_with_the_default_config():
+    """
+        MYT-484: the trigger from the report -- a manager built
+        without a config reads ``sshd_config_path`` from the typed
+        default instead of raising AttributeError.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("cat", _SSHD_CONFIG_PATH)] = _ok(stdout="Port 2222\n")
+
+    manager = MacosSshServerConfigurationManager(runner=runner)
+    setting = manager.get_sshd_setting(keyword="Port")
+
+    testbase.assert_true(setting is not None)
+    testbase.assert_equal(setting.value, "2222")
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-191: a failed read is not an empty file
+# ----------------------------------------------------------------------
+
+
+_PERMISSION_DENIED = "cat: {}: Permission denied"
+_NO_SUCH_FILE = "cat: {}: No such file or directory"
+_READ_FAILED = "could not read the current file content; nothing was written"
+
+
+def _tee_calls(runner: _MockCommandRunner) -> list:
+    rtnval = [c for c in runner.calls if c["args"][:1] == ["tee"]]
+    return rtnval
+
+
+def test_add_authorized_key_does_not_overwrite_an_unreadable_file():
+    """
+        MYT-191: when ``cat`` fails with "Permission denied" the
+        existing keys are unknown; the verb fails and writes nothing
+        (it used to replace the file with only the new key).
+    """
+    line, _ = _build_test_key(label="new@host")
+    runner = _MockCommandRunner()
+    runner.results[("cat", _AUTHORIZED_KEYS_PATH)] = _fail(
+        stderr=_PERMISSION_DENIED.format(_AUTHORIZED_KEYS_PATH),
+    )
+
+    manager = MacosSshServerConfigurationManager(
+        runner=runner,
+        config=MacosSshServerConfigurationManagerConfig(elevated=True),
+    )
+    result = manager.add_authorized_key(user="alice", key=line)
+
+    testbase.assert_equal(result.status, MacosSshActionStatus.FAILED)
+    testbase.assert_equal(result.message, _READ_FAILED)
+    testbase.assert_equal(result.command, ["cat", _AUTHORIZED_KEYS_PATH])
+    testbase.assert_equal(result.user, "alice")
+    testbase.assert_true("Permission denied" in result.stderr)
+    testbase.assert_equal(_tee_calls(runner), [])
+    return
+
+
+def test_add_authorized_key_creates_a_missing_file():
+    """
+        MYT-191: "No such file or directory" is still the empty
+        starting point; the new key is written.
+    """
+    line, _ = _build_test_key(label="new@host")
+    runner = _MockCommandRunner()
+    runner.results[("cat", _AUTHORIZED_KEYS_PATH)] = _fail(
+        stderr=_NO_SUCH_FILE.format(_AUTHORIZED_KEYS_PATH),
+    )
+
+    manager = MacosSshServerConfigurationManager(
+        runner=runner,
+        config=MacosSshServerConfigurationManagerConfig(elevated=True),
+    )
+    result = manager.add_authorized_key(user="alice", key=line)
+
+    testbase.assert_equal(result.status, MacosSshActionStatus.SUCCESS)
+    tee_calls = _tee_calls(runner)
+    testbase.assert_equal(len(tee_calls), 1)
+    testbase.assert_true(line in tee_calls[0]["stdin"])
+    return
+
+
+def test_remove_authorized_key_fails_on_an_unreadable_file():
+    """
+        MYT-191: an unreadable ``authorized_keys`` is reported FAILED,
+        not SKIPPED "file does not exist" (a revocation must not
+        silently do nothing).
+    """
+    _, fingerprint = _build_test_key(label="old@host")
+    runner = _MockCommandRunner()
+    runner.results[("cat", _AUTHORIZED_KEYS_PATH)] = _fail(
+        stderr=_PERMISSION_DENIED.format(_AUTHORIZED_KEYS_PATH),
+    )
+
+    manager = MacosSshServerConfigurationManager(
+        runner=runner,
+        config=MacosSshServerConfigurationManagerConfig(elevated=True),
+    )
+    result = manager.remove_authorized_key(
+        user="alice", fingerprint=fingerprint,
+    )
+
+    testbase.assert_equal(result.status, MacosSshActionStatus.FAILED)
+    testbase.assert_equal(result.message, _READ_FAILED)
+    testbase.assert_equal(_tee_calls(runner), [])
+    return
+
+
+def test_sshd_config_writes_fail_on_an_unreadable_file():
+    """
+        MYT-191: set / remove setting and add / remove match block
+        never rewrite ``sshd_config`` from a failed read.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("cat", _SSHD_CONFIG_PATH)] = _fail(
+        stderr="cat: {}: Input/output error".format(_SSHD_CONFIG_PATH),
+    )
+    manager = MacosSshServerConfigurationManager(
+        runner=runner,
+        config=MacosSshServerConfigurationManagerConfig(elevated=True),
+    )
+
+    results = [
+        manager.set_sshd_setting(keyword="Port", value="2222"),
+        manager.remove_sshd_setting(keyword="Port"),
+        manager.add_match_block(
+            criteria="User git", settings={"X11Forwarding": "no"},
+        ),
+        manager.remove_match_block(criteria="User git"),
+    ]
+
+    for result in results:
+        testbase.assert_equal(result.status, MacosSshActionStatus.FAILED)
+        testbase.assert_equal(result.message, _READ_FAILED)
+        testbase.assert_equal(result.command, ["cat", _SSHD_CONFIG_PATH])
+    testbase.assert_equal(_tee_calls(runner), [])
+    return
+
+
+def test_set_sshd_setting_treats_a_timed_out_read_as_unknown():
+    """
+        MYT-191: a read that timed out says nothing about the file
+        content, whatever its stderr.
+    """
+
+    @dataclass
+    class _TimedOutResult:
+        exit_code: int = -1
+        stdout: str = ""
+        stderr: str = ""
+        timed_out: bool = True
+
+    runner = _MockCommandRunner()
+    runner.results[("cat", _SSHD_CONFIG_PATH)] = _TimedOutResult()
+    manager = MacosSshServerConfigurationManager(
+        runner=runner,
+        config=MacosSshServerConfigurationManagerConfig(),
+    )
+    result = manager.set_sshd_setting(keyword="Port", value="2222")
+
+    testbase.assert_equal(result.status, MacosSshActionStatus.FAILED)
+    testbase.assert_equal(_tee_calls(runner), [])
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-191 (D38): the read that feeds a write uses the write's elevation
+# ----------------------------------------------------------------------
+
+def test_write_verbs_read_with_the_write_elevation():
+    """
+        MYT-191: the ``cat`` of ``authorized_keys`` / ``sshd_config``
+        inside a write verb runs with ``config.elevated``, so another
+        user's 0600 file is read (and kept) instead of failing.
+    """
+    line, _ = _build_test_key(label="new@host")
+    for elevated in [True, False]:
+        runner = _MockCommandRunner()
+        runner.results[("cat", _AUTHORIZED_KEYS_PATH)] = _ok(stdout="")
+        runner.results[("cat", _SSHD_CONFIG_PATH)] = _ok(stdout="")
+        manager = MacosSshServerConfigurationManager(
+            runner=runner,
+            config=MacosSshServerConfigurationManagerConfig(
+                elevated=elevated,
+            ),
+        )
+        manager.add_authorized_key(user="alice", key=line)
+        manager.set_sshd_setting(keyword="PermitRootLogin", value="no")
+
+        cat_calls = [c for c in runner.calls if c["args"][0] == "cat"]
+        testbase.assert_equal(len(cat_calls), 2)
+        for call in cat_calls:
+            testbase.assert_equal(call["elevated"], elevated)
+    return
+
+
+def test_read_verbs_still_never_elevate():
+    """
+        MYT-191 / D38: read verbs keep ``elevated=False``.
+    """
+    runner = _MockCommandRunner()
+    runner.results[("cat", _AUTHORIZED_KEYS_PATH)] = _ok(stdout="")
+    runner.results[("cat", _SSHD_CONFIG_PATH)] = _ok(stdout="")
+    manager = MacosSshServerConfigurationManager(
+        runner=runner,
+        config=MacosSshServerConfigurationManagerConfig(elevated=True),
+    )
+    manager.list_authorized_keys(user="alice")
+    manager.list_sshd_settings()
+
+    testbase.assert_true(len(runner.calls) >= 2)
+    for call in runner.calls:
+        testbase.assert_equal(call["elevated"], False)
     return

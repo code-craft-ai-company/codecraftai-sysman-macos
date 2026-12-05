@@ -307,8 +307,10 @@ This matches OpenSSH's `ssh-keygen -lf` format exactly.  No external
 | Read sshd_config | `cat /etc/ssh/sshd_config` |
 | Read authorized_keys | `cat /Users/<user>/.ssh/authorized_keys` |
 
-All read commands pass `elevated=False` regardless of
-`config.elevated`.
+All read verbs pass `elevated=False` regardless of
+`config.elevated`.  The `cat` a write verb uses to read the file it
+rewrites runs with the write's elevation (D38, MYT-191), so another
+user's 0600 `authorized_keys` is read and kept.
 
 ---
 
@@ -357,7 +359,7 @@ matching fields.
 
 **Validates: Requirements 1.3, 1.4**
 
-### Property 3: Read Never Elevates
+### Property 3: Read Verbs Never Elevate
 
 *For any* call to a read verb, the runner is invoked with
 `elevated=False` regardless of `config.elevated`.
@@ -642,7 +644,7 @@ assert plan.command == ["tee", "/etc/ssh/sshd_config"]
   -k system/com.openssh.sshd` exactly — this is the principal
   macOS-vs-Linux divergence.
 - A dedicated test proves the manager honours `elevated=True` on
-  write paths and `elevated=False` on read paths regardless of
-  config.
+  write paths (including the read that feeds the write, D38) and
+  `elevated=False` on read verbs regardless of config.
 - A dedicated test proves `add_authorized_key` returns `FAILED` with
   a descriptive `message` when the key text fails to parse.

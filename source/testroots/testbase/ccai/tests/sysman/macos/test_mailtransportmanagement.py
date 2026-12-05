@@ -16,6 +16,8 @@ from ccai import testbase
 
 from ccai.interfaces.icommandrunner import RunResult
 
+from ccai.sysman.common.featurebase import FeatureConfig
+
 from ccai.sysman.macos.mailtransportmanagement import (
     MacosMailTransportManager,
     MacosMtaActionStatus,
@@ -673,8 +675,8 @@ def test_writes_elevate():
 
 def test_reads_never_elevate():
     """
-        Reads MUST NOT pass ``elevated=True`` even when the config
-        requests it.
+        Read verbs MUST NOT pass ``elevated=True`` even when the config
+        requests it (D38: only reads that feed a write elevate).
     """
     runner = _MockCommandRunner()
     runner.results[("postconf", "-n")] = _ok(stdout="myhostname = h\n")
@@ -848,4 +850,141 @@ def test_parse_mailq_active_marker():
     testbase.assert_equal(status.pending_count, 1)
     testbase.assert_equal(status.deferred_count, 1)
     testbase.assert_equal(status.total_size_bytes, 1024)
+    return
+
+
+
+# ----------------------------------------------------------------------
+# MYT-484: the manager is usable with the default (omitted) config
+# ----------------------------------------------------------------------
+
+
+def test_default_config_is_the_typed_config():
+    """
+        MYT-484: constructing the manager without a config yields the
+        typed config, so feature-specific fields can be read.
+    """
+    manager = MacosMailTransportManager(runner=_MockCommandRunner())
+
+    testbase.assert_true(isinstance(manager.config, MacosMtaManagerConfig))
+    testbase.assert_equal(
+        manager.config.aliases_file, MacosMtaManagerConfig().aliases_file,
+    )
+    testbase.assert_equal(manager.config.dry_run, False)
+    testbase.assert_equal(manager.config.elevated, False)
+    return
+
+
+def test_plain_feature_config_is_promoted_to_the_typed_config():
+    """
+        MYT-484: a base ``FeatureConfig`` keeps its ``dry_run`` /
+        ``elevated`` flags and gains the feature defaults.
+    """
+    manager = MacosMailTransportManager(
+        runner=_MockCommandRunner(),
+        config=FeatureConfig(dry_run=True, elevated=True),
+    )
+
+    testbase.assert_true(isinstance(manager.config, MacosMtaManagerConfig))
+    testbase.assert_equal(manager.config.dry_run, True)
+    testbase.assert_equal(manager.config.elevated, True)
+    testbase.assert_equal(
+        manager.config.aliases_file, MacosMtaManagerConfig().aliases_file,
+    )
+    return
+
+
+def test_typed_config_is_kept_as_given():
+    """
+        MYT-484: a typed config passed by the caller is used as is.
+    """
+    config = MacosMtaManagerConfig(elevated=True)
+    manager = MacosMailTransportManager(runner=_MockCommandRunner(), config=config)
+
+    testbase.assert_true(manager.config is config)
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-191: the aliases file is never rewritten from a failed read
+# ----------------------------------------------------------------------
+
+
+def test_add_alias_fails_when_the_aliases_file_cannot_be_read():
+    """
+        MYT-191: an unreadable aliases file is not replaced by a file
+        holding only the new alias.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = _ok()
+    runner.results[("cat", _ALIASES_PATH)] = _fail(
+        stderr="cat: {}: Permission denied".format(_ALIASES_PATH),
+    )
+
+    manager = MacosMailTransportManager(
+        runner=runner,
+        config=MacosMtaManagerConfig(elevated=True),
+    )
+    result = manager.add_alias(local="alice", remote="alice@example.com")
+
+    testbase.assert_equal(result.status, MacosMtaActionStatus.FAILED)
+    testbase.assert_equal(result.command, ["cat", _ALIASES_PATH])
+    testbase.assert_true("Permission denied" in result.stderr)
+    changing_calls = [
+        c for c in runner.calls
+        if c["args"][:1] == ["tee"] or c["args"] == ["newaliases"]
+    ]
+    testbase.assert_equal(changing_calls, [])
+    return
+
+
+def test_remove_alias_fails_when_the_aliases_file_cannot_be_read():
+    """
+        MYT-191: an unreadable aliases file is reported FAILED, not
+        SKIPPED as a missing file.
+    """
+    runner = _MockCommandRunner()
+    runner.default_result = _ok()
+    runner.results[("cat", _ALIASES_PATH)] = _fail(
+        stderr="cat: {}: Permission denied".format(_ALIASES_PATH),
+    )
+
+    manager = MacosMailTransportManager(
+        runner=runner,
+        config=MacosMtaManagerConfig(elevated=True),
+    )
+    result = manager.remove_alias(local="alice")
+
+    testbase.assert_equal(result.status, MacosMtaActionStatus.FAILED)
+    tee_calls = [c for c in runner.calls if c["args"][:1] == ["tee"]]
+    testbase.assert_equal(tee_calls, [])
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-191 (D38): the read that feeds a write uses the write's elevation
+# ----------------------------------------------------------------------
+
+def test_alias_writes_read_the_aliases_file_with_the_write_elevation():
+    """
+        MYT-191: the ``cat`` of the aliases file inside add_alias /
+        remove_alias runs with ``config.elevated``.
+    """
+    for elevated in [True, False]:
+        runner = _MockCommandRunner()
+        runner.default_result = _ok()
+        runner.results[("cat", _ALIASES_PATH)] = _ok(
+            stdout="alice: alice@example.com\n",
+        )
+        manager = MacosMailTransportManager(
+            runner=runner,
+            config=MacosMtaManagerConfig(elevated=elevated),
+        )
+        manager.add_alias(local="bob", remote="bob@example.com")
+        manager.remove_alias(local="alice")
+
+        cat_calls = [c for c in runner.calls if c["args"][0] == "cat"]
+        testbase.assert_equal(len(cat_calls), 2)
+        for call in cat_calls:
+            testbase.assert_equal(call["elevated"], elevated)
     return

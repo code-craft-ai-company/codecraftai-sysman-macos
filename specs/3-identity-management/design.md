@@ -461,6 +461,7 @@ same workflow with different primitives.
 | `RealmKind` enum on join spec | Not modelled | `MacosRealmJoinSpec` does not carry a kind because `dsconfigad` only supports AD; an unsupported-kind path is unreachable |
 | `extra_options` on join spec | Not modelled | `dsconfigad` extras (e.g. `-mobile`, `-mobileconfirm`) belong in a follow-up batch |
 | Open Directory enumeration in `list_joined_realms` | Returns single-element list only | OD enumeration via `dscl /Search -read / SearchPolicy` is a follow-up batch |
+| Secrets off argv | `-password <pw>` stays on the `dsconfigad` argv (redacted only in the recorded argv) | MYT-247 (D38): dsconfigad(8) does not say whether its password prompt reads stdin; kept until a macOS host confirms a stdin route |
 
 These deviations are intentional and tracked in `tasks.md`.  They
 do not break cross-OS contract conformance because the contract's

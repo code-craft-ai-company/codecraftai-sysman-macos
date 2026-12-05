@@ -76,7 +76,9 @@ against the declared desired state.
    probe and whose ``Content`` is NOT ``"Apple_APFS"`` (those are
    container partitions, not volumes).
 3. THE SYSTEM SHALL populate ``MacosVolumeInfo.size_bytes`` from the
-   APFS volume's ``CapacityCeiling`` field, and
+   APFS volume's ``CapacityQuota`` field (its quota; 0 = none;
+   ``CapacityCeiling`` is a container key and is read only when the
+   volume carries no ``CapacityQuota``, MYT-638), and
    ``MacosVolumeInfo.used_bytes`` from ``CapacityInUse`` when present.
 4. THE SYSTEM SHALL populate ``MacosVolumeInfo.pool`` with the
    container's ``ContainerReference`` for APFS volumes; ``None``
@@ -97,8 +99,10 @@ can claim it.
 1. WHEN the coordinator provides a `MacosVolumeSpec` with `name`,
    `pool` (the container reference), `size_bytes`, and `filesystem`
    THE SYSTEM SHALL dispatch `diskutil apfs addVolume <pool>
-   <filesystem> <name> -size <size_bytes>B` through the command runner
-   with `elevated=True` when configured.
+   <filesystem> <name> -quota <size_bytes>B` (no `-quota` when
+   `size_bytes` is 0) through the command runner with
+   `elevated=True` when configured (MYT-638: diskutil(8) `addVolume`
+   takes `-quota` / `-reserve`, not `-size`).
 2. WHEN the spec's `pool` is `None` AND the config's
    `default_container_id` is also `None` THE SYSTEM SHALL return
    `MacosStorageActionResult(status=FAILED)` with a descriptive
@@ -142,24 +146,23 @@ volume by id, so that decommissioned data is reclaimed.
 
 ---
 
-### Requirement 5: Resize a Volume (Container-Level Semantic)
+### Requirement 5: Resize a Volume; Resize an APFS Container
 
 **User Story:** As a maintenance coordinator, I want to grow or shrink
-the storage available to a volume by id, so that capacity tracks
-changing workload.
+an HFS+ volume or an APFS container, so that capacity tracks changing
+workload, without resizing every volume of a container by accident.
 
 #### Acceptance Criteria
 
 1. WHEN the coordinator calls `resize_volume(volume_id, size_bytes)`
-   on an APFS volume THE SYSTEM SHALL dispatch `diskutil apfs
-   resizeContainer <container> <size_bytes>B` — APFS volumes share
-   the container's free space dynamically, so resizing the container
-   is the closest analogue to a per-volume resize.  The result's
-   `target` SHALL be the container id; `pool` and `volume` are also
-   populated.
+   on an APFS volume THE SYSTEM SHALL return
+   `MacosStorageActionResult(status=FAILED)` naming `resize_container`
+   and run nothing (MYT-192: an APFS volume has no size of its own;
+   diskutil(8) `apfs resizeContainer` resizes the whole container
+   shared by every volume).
 2. WHEN the coordinator calls `resize_volume(volume_id, size_bytes)`
    on an HFS+ volume THE SYSTEM SHALL dispatch `diskutil resizeVolume
-   <volume_id> <size_bytes>B` instead.
+   <volume_id> <size_bytes>B`.
 3. WHEN the volume's current size is within 1 MiB of `size_bytes` THE
    SYSTEM SHALL skip execution and return
    `MacosStorageActionResult(status=SKIPPED)`.
@@ -169,20 +172,30 @@ changing workload.
 5. WHEN dry-run mode is active THE SYSTEM SHALL NOT execute any
    command and SHALL return
    `MacosStorageActionResult(status=DRY_RUN)`.
+6. WHEN the coordinator calls `resize_container(container_id,
+   size_bytes)` THE SYSTEM SHALL dispatch `diskutil apfs
+   resizeContainer <container_id> <size_bytes>B` (`0` grows the
+   container into the free space) with `elevated=True` when
+   configured; SKIPPED when the container's `CapacityCeiling` is
+   within 1 MiB; FAILED when the container does not exist; the
+   SUCCESS `message` states that every volume shares the new size.
 
 ---
 
 ### Requirement 6: Create an APFS Container (Pool)
 
 **User Story:** As a maintenance coordinator, I want to create an APFS
-container that spans one or more disks, so that volumes can be carved
-out of the resulting pool.
+container on a disk, so that volumes can be carved out of the
+resulting pool.
 
 #### Acceptance Criteria
 
-1. WHEN the coordinator provides a `MacosPoolSpec` with `disks` THE
-   SYSTEM SHALL dispatch `diskutil apfs createContainer <disks...>`
-   through the command runner with `elevated=True` when configured.
+1. WHEN the coordinator provides a `MacosPoolSpec` with exactly one
+   disk THE SYSTEM SHALL dispatch `diskutil apfs createContainer
+   <disk>` through the command runner with `elevated=True` when
+   configured; any other number of disks SHALL return `FAILED`
+   without running anything (MYT-638: diskutil(8) `createContainer`
+   takes one device).
 2. WHEN any of the listed disks is already a Physical Store of an
    existing APFS container THE SYSTEM SHALL skip execution and return
    `MacosStorageActionResult(status=SKIPPED)` populated with the
@@ -222,54 +235,27 @@ container by reference, so that the underlying disks are reclaimed.
 
 ---
 
-### Requirement 8: Add a Disk to an APFS Container
-
-**User Story:** As a maintenance coordinator, I want to add another
-physical disk to an existing APFS container, so that the container's
-free pool grows.
+### Requirement 8: Add a Disk to an APFS Container (not supported)
 
 #### Acceptance Criteria
 
 1. WHEN the coordinator calls `add_to_pool(pool_name, disk_id)` THE
-   SYSTEM SHALL dispatch `diskutil apfs resizeContainer <pool_name> 0
-   <disk_id>` through the command runner with `elevated=True` when
-   configured (the `0` instructs `diskutil` to keep the current size
-   while adding the new physical store).
-2. WHEN `disk_id` is already a Physical Store of `pool_name` THE
-   SYSTEM SHALL skip execution and return
-   `MacosStorageActionResult(status=SKIPPED)`.
-3. WHEN the operation succeeds THE SYSTEM SHALL return
-   `MacosStorageActionResult(status=SUCCESS)`.
-4. WHEN dry-run mode is active THE SYSTEM SHALL NOT execute any
-   command and SHALL return
-   `MacosStorageActionResult(status=DRY_RUN)`.
+   SYSTEM SHALL return `MacosStorageActionResult(status=FAILED)` with
+   a "not supported on APFS" `message` and run nothing (MYT-638:
+   diskutil(8) has no verb that adds a physical store to an APFS
+   container; the tokens after the `resizeContainer` size are
+   partition triplets).
 
 ---
 
-### Requirement 9: Remove a Disk from an APFS Container
-
-**User Story:** As a maintenance coordinator, I want to evict a
-physical disk from an APFS container, so that the disk can be reused
-or decommissioned.
+### Requirement 9: Remove a Disk from an APFS Container (not supported)
 
 #### Acceptance Criteria
 
 1. WHEN the coordinator calls `remove_from_pool(pool_name, disk_id)`
-   THE SYSTEM SHALL dispatch `diskutil apfs resizeContainer
-   <pool_name> 0 -none <disk_id>` through the command runner with
-   `elevated=True` when configured.
-2. WHEN `disk_id` is not currently a Physical Store of `pool_name`
-   THE SYSTEM SHALL skip execution and return
-   `MacosStorageActionResult(status=SKIPPED)`.
-3. WHEN the operation succeeds THE SYSTEM SHALL return
-   `MacosStorageActionResult(status=SUCCESS)` whose `message` carries
-   a data-loss advisory.
-4. WHEN APFS rejects the eviction (e.g. because the container is in
-   use) THE SYSTEM SHALL surface the runner's stderr verbatim on a
-   `MacosStorageActionResult(status=FAILED)`.
-5. WHEN dry-run mode is active THE SYSTEM SHALL NOT execute any
-   command and SHALL return
-   `MacosStorageActionResult(status=DRY_RUN)`.
+   THE SYSTEM SHALL return `MacosStorageActionResult(status=FAILED)`
+   with a "not supported on APFS" `message` and run nothing
+   (MYT-638).
 
 ---
 

@@ -168,14 +168,19 @@ certificate (and optionally its key) to a filesystem path.
 
 1. WHEN the coordinator calls
    `export_certificate(alias, path, include_private_key=False)` AND
-   `include_private_key` is `False` THE SYSTEM SHALL invoke
-   `security export -k <keychain> -t certs -f pemseq -o <path>`
-   filtered to the requested alias.
-2. WHEN `include_private_key=True` THE SYSTEM SHALL invoke
-   `security export -k <keychain> -t identities -f pkcs12 -o
-   <path>` (PFX/PKCS12 is the macOS native form for cert+key
-   bundles).  Passphrase prompts are accepted via runner stdin
-   when supplied.
+   `include_private_key` is `False` THE SYSTEM SHALL read only the
+   alias's certificate with `security find-certificate -c <alias>
+   -p <keychain>` and write it to `<path>` with `tee` (MYT-284:
+   `security export` has no item selector and exports the whole
+   keychain).
+2. WHEN `include_private_key=True` THE SYSTEM SHALL build a PKCS#12
+   bundle of the alias's stored certificate and key with
+   `openssl pkcs12 -export -in <cert_dir>/<alias>.pem -inkey
+   <cert_dir>/<alias>.key -name <alias> -out <path> -passout
+   stdin`, the passphrase on runner stdin (MYT-284: `security
+   export` reads a PKCS#12 passphrase from `-P` or a GUI prompt,
+   never from stdin).  A missing passphrase SHALL return `FAILED`
+   before anything runs.
 3. WHEN the alias is unknown THE SYSTEM SHALL return
    `status=FAILED` with `detail="alias not found"`.
 4. WHEN the destination path already exists with byte-identical
@@ -239,7 +244,8 @@ without extraneous reissuance.
 1. WHEN `config.dry_run=True` THE SYSTEM SHALL NOT dispatch any
    mutating command.
 2. WHEN `config.elevated=True` THE SYSTEM SHALL dispatch mutating
-   commands elevated.  Reads SHALL NOT elevate.
+   commands elevated, and the probes that feed them (D38).  Read
+   verbs SHALL NOT elevate.
 3. WHEN any dispatched command fails THE SYSTEM SHALL return
    `status=FAILED` with `exit_code`, `stdout`, `stderr`, and
    `command` populated.

@@ -13,6 +13,8 @@ from ccai import testbase
 
 from ccai.interfaces.icommandrunner import RunResult
 
+from ccai.sysman.common.featurebase import FeatureConfig
+
 from ccai.sysman.macos.kdumpmanagement import (
     MacosKdumpActionStatus,
     MacosKdumpManager,
@@ -421,4 +423,56 @@ def test_clear_old_dumps_rejects_negative_age():
     testbase.assert_equal(result.status, MacosKdumpActionStatus.FAILED)
     testbase.assert_equal(result.message, "age_days must be >= 0")
     testbase.assert_equal(len(runner.calls), 0)
+    return
+
+
+
+# ----------------------------------------------------------------------
+# MYT-484: the manager is usable with the default (omitted) config
+# ----------------------------------------------------------------------
+
+
+def test_default_config_is_the_typed_config():
+    """
+        MYT-484: constructing the manager without a config yields the
+        typed config, so feature-specific fields can be read.
+    """
+    manager = MacosKdumpManager(runner=_MockCommandRunner())
+
+    testbase.assert_true(isinstance(manager.config, MacosKdumpManagerConfig))
+    testbase.assert_equal(
+        manager.config.report_dir, MacosKdumpManagerConfig().report_dir,
+    )
+    testbase.assert_equal(manager.config.dry_run, False)
+    testbase.assert_equal(manager.config.elevated, False)
+    return
+
+
+def test_plain_feature_config_is_promoted_to_the_typed_config():
+    """
+        MYT-484: a base ``FeatureConfig`` keeps its ``dry_run`` /
+        ``elevated`` flags and gains the feature defaults.
+    """
+    manager = MacosKdumpManager(
+        runner=_MockCommandRunner(),
+        config=FeatureConfig(dry_run=True, elevated=True),
+    )
+
+    testbase.assert_true(isinstance(manager.config, MacosKdumpManagerConfig))
+    testbase.assert_equal(manager.config.dry_run, True)
+    testbase.assert_equal(manager.config.elevated, True)
+    testbase.assert_equal(
+        manager.config.report_dir, MacosKdumpManagerConfig().report_dir,
+    )
+    return
+
+
+def test_typed_config_is_kept_as_given():
+    """
+        MYT-484: a typed config passed by the caller is used as is.
+    """
+    config = MacosKdumpManagerConfig(elevated=True)
+    manager = MacosKdumpManager(runner=_MockCommandRunner(), config=config)
+
+    testbase.assert_true(manager.config is config)
     return

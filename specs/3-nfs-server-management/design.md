@@ -362,7 +362,8 @@ result = manager.add_export(spec=spec)
 
 The manager dispatches:
 
-1. ``["cat", "/etc/exports"]`` (``elevated=False``) — read.
+1. ``["cat", "/etc/exports"]`` (``elevated=True``: the read feeds
+   the write, D38) — read.
 2. ``["tee", "/etc/exports"]`` (``elevated=True``,
    ``stdin=<rendered>``) — write.  Stdin contains
    ``/Users/Shared/share -ro -alldirs -mapall=nobody -network 0.0.0.0 -mask 0.0.0.0\n``.
@@ -425,8 +426,8 @@ freely.
    the reload's ``command`` / ``exit_code`` / ``stderr`` is on the
    returned result.
 4. **Read isolation.** Read verbs never pass ``elevated=True``;
-   the ``cat`` / ``showmount -e`` probes used inside write paths to
-   drive idempotency also do not elevate.
+   the ``cat`` of the exports file inside a write verb runs with the
+   write's elevation (D38, MYT-191).
 5. **Service delegation.** This module never invokes ``launchctl``.
    Daemon restart is the responsibility of ``3-service-management``.
 

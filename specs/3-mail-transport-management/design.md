@@ -398,7 +398,8 @@ Read verbs raise `MacosMtaQueryError` carrying `command`,
     invokes `sendmail -t` with stdin.
   - `get_queue_status` parses representative `mailq` output.
   - `flush_queue` invokes `postqueue -f`.
-  - Writes elevate when configured; reads never elevate.
+  - Writes elevate when configured (with the read that feeds them,
+    D38); read verbs never elevate.
   - Failures surface `exit_code` / `stderr`.
   - `add_alias` maps to `FAILED` when `newaliases` fails after a
     successful `tee`.

@@ -115,8 +115,8 @@ between the declared posture and the running daemon.
    the result with `is_active=False`.
 4. WHEN `named-checkconf -p` exits non-zero with a non-empty
    stderr THE SYSTEM SHALL raise `MacosDnsQueryError`.
-5. THE SYSTEM SHALL NOT pass `elevated=True` for any read
-   dispatch.
+5. THE SYSTEM SHALL NOT pass `elevated=True` for any dispatch
+   of a read verb.
 
 ---
 
@@ -233,8 +233,14 @@ dispatching the apply command.
    without dispatching `rndc reconfig` or `rndc reload`.
 2. WHEN any write verb completes the file mutations BUT
    `named-checkzone` fails THE SYSTEM SHALL return `FAILED`.
-3. THE `design.md` SHALL document that validation failures
-   leave the file mutations on disk for forensic inspection.
+3. WHEN `add_zone`'s validation fails THE SYSTEM SHALL keep the
+   rejected files as `<named.conf>.rejected` and
+   `<zone file>.rejected`, restore `named.conf` and restore the
+   zone file (or remove it when the verb created it) (MYT-631).
+4. THE initial zone file written by `add_zone` SHALL hold an
+   address record for its in-zone name server `ns1.<name>.`
+   (`MacosDnsZoneSpec.name_server_address`, default `127.0.0.1`;
+   AAAA for an IPv6 address), as the Ubuntu manager (MYT-631).
 
 ---
 
@@ -253,7 +259,9 @@ write verb to honour dry-run and to elevate predictably.
 3. WHEN the runner returns non-zero on a write THE SYSTEM
    SHALL return `MacosDnsActionResult(status=FAILED, ...)`
    without raising.
-4. THE SYSTEM SHALL never elevate read verbs.
+4. THE SYSTEM SHALL never elevate read verbs; the reads and
+   probes inside a write verb (`cat` / `test -e` of `named.conf`
+   and the zone file) run with the write's elevation (D38).
 
 ---
 

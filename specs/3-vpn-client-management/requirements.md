@@ -49,6 +49,11 @@ so that the daemon binary and `tailscale` CLI are present.
 5. WHERE the runner is configured for elevation THE SYSTEM SHALL pass
    `elevated=True` for the `installer` command (PKG path). Homebrew runs
    unelevated by convention.
+5a. WHEN a `.pkg` is downloaded THE SYSTEM SHALL stage it in a private
+   directory created per call with `mktemp -d
+   <pkg_cache_dir>/ccai-vpn-pkg.XXXXXXXX`, run `mktemp`, `curl` and
+   `pkgutil --check-signature` with the install's write elevation, and
+   remove the directory afterwards (MYT-024).
 6. IF the install fails THEN THE SYSTEM SHALL return
    `MacosVPNActionResult(status=FAILED, …)`.
 7. WHEN dry-run mode is active THE SYSTEM SHALL NOT execute any command and

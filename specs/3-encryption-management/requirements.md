@@ -52,8 +52,10 @@ need to branch on volume kind.
    passphrase plist on stdin.
 2. WHEN the coordinator calls `enable_encryption(volume, spec)` AND
    the volume is a data volume THE SYSTEM SHALL dispatch
-   `diskutil apfs encryptVolume <volume> -user <user>` with the
-   passphrase delivered via runner `stdin`.
+   `diskutil apfs encryptVolume <volume> -user <user>
+   -stdinpassphrase` with the passphrase delivered via runner `stdin`
+   (diskutil(8) reads stdin only with `-stdinpassphrase`; `-user`
+   takes `disk` or a cryptographic-user UUID; MYT-632).
 3. WHEN the volume is already encrypted THE SYSTEM SHALL skip
    execution and return
    `MacosEncryptionActionResult(status=SKIPPED)`.
@@ -70,6 +72,23 @@ need to branch on volume kind.
    `requires_reboot=True` on the returned result.
 8. THE SYSTEM SHALL NEVER include the passphrase value in the
    recorded `command` field on the returned result.
+9. WHEN `enable_encryption(volume, spec)` is called WITHOUT
+   `recovery_key_path` on the boot volume THE SYSTEM SHALL return
+   fdesetup's stdout unchanged; the result then contains the personal
+   recovery key and is sensitive (D39).
+10. WHEN `enable_encryption(volume, spec, recovery_key_path=<path>)`
+   is called on the boot volume THE SYSTEM SHALL append
+   `-outputplist` (fdesetup(8): prints the recovery key information
+   as a plist), write the plist's `RecoveryKey` to `<path>` with mode
+   0600 (`touch`, `chmod 600`, `dd of=<path>` with the key on stdin,
+   as `rotate_key`) and replace the key with
+   `<recovery-key-redacted>` in the result's stdout and stderr (D39).
+   WHEN no non-empty `RecoveryKey` string is recognised THE SYSTEM
+   SHALL keep the raw stdout, write nothing and return FAILED
+   (`recovery_key_not_recognised`); WHEN the write fails it SHALL
+   return FAILED (`recovery_key_write_failed`) with the key redacted.
+   A `recovery_key_path` on a data volume (or an empty path) SHALL
+   return FAILED (`recovery_key_path_invalid`) without dispatching.
 
 ---
 
@@ -158,10 +177,16 @@ can be replaced.
 
 #### Acceptance Criteria
 
-1. WHEN the coordinator calls `rotate_key(volume)` AND the volume
-   is the boot volume THE SYSTEM SHALL dispatch
-   `fdesetup changerecovery -personal` with `elevated=True` when
-   configured.
+1. WHEN the coordinator calls `rotate_key(volume, user=,
+   passphrase=, recovery_key_path=)` AND the volume is the boot
+   volume THE SYSTEM SHALL dispatch
+   `fdesetup changerecovery -personal -inputplist -outputplist` with a `Username` / `Password` plist on stdin and
+   `elevated=True` when configured, take `RecoveryKey` from the output
+   plist and write it to `recovery_key_path` with mode 0600; the key
+   SHALL NOT appear on the result (MYT-632, fdesetup(8)).
+1a. WHEN `user` / `passphrase` or `recovery_key_path` is missing THE
+   SYSTEM SHALL return FAILED (`credentials_required` /
+   `recovery_key_path_required`) without dispatching any command.
 2. WHEN the coordinator calls `rotate_key(volume)` AND the volume
    is a data volume THE SYSTEM SHALL return
    `MacosEncryptionActionResult(status=FAILED,
@@ -175,29 +200,27 @@ can be replaced.
 
 ---
 
-### Requirement 6: Back Up the Recovery Key
+### Requirement 6: Back Up the Recovery Key (not supported on macOS)
 
-**User Story:** As a maintenance coordinator, I want to back up the
-FileVault personal recovery key to a filesystem path, so that a
-copy is available for recovery in the event of credential loss.
+**User Story:** As a maintenance coordinator, I want a backup request
+never to change the recovery key, so that a key already escrowed
+elsewhere stays valid.
 
 #### Acceptance Criteria
 
-1. WHEN the coordinator calls `backup_recovery_key(volume, path)`
-   AND the volume is the boot volume THE SYSTEM SHALL dispatch
-   `fdesetup showrecoverykey` to capture the recovery key on
-   stdout, then dispatch `tee <path>` with the recovery key
-   delivered via runner `stdin`.
-2. WHEN the coordinator calls `backup_recovery_key(volume, path)`
-   AND the volume is a data volume THE SYSTEM SHALL return
-   `MacosEncryptionActionResult(status=FAILED,
-   detail="backup_recovery_key_unsupported_for_data_volume_on_macos")`
-   without dispatching any command.
-3. THE SYSTEM SHALL NEVER include the recovery key value in the
-   recorded `command` field on the returned result.
-4. WHEN dry-run mode is active THE SYSTEM SHALL NOT execute any
-   command and SHALL return
-   `MacosEncryptionActionResult(status=DRY_RUN)`.
+1. WHEN the coordinator calls `backup_recovery_key(volume, path)` THE
+   SYSTEM SHALL return `MacosEncryptionActionResult(status=FAILED,
+   detail="backup_recovery_key_not_supported_on_macos", command=[])`
+   with a `stderr` saying that macOS cannot reveal the current
+   personal recovery key and pointing to `rotate_key`, and SHALL NOT
+   dispatch any command, for every volume kind and in dry-run mode
+   (MYT-632: fdesetup(8) has no `showrecoverykey`; a personal key is
+   shown only when `enable` / `changerecovery` creates it, and a
+   rotation would invalidate the escrowed key).
+2. `rotate_key` is the supported way to obtain a personal recovery
+   key file: it writes the NEW key 0600 to `recovery_key_path`
+   (Requirement 5) and never includes the key value in the recorded
+   `command`, `stdout` or `stderr` fields.
 
 ---
 
@@ -211,8 +234,8 @@ filesystem becomes available.
 
 1. WHEN the coordinator calls `unlock_volume(volume, passphrase)`
    AND the volume is a data volume THE SYSTEM SHALL dispatch
-   `diskutil apfs unlockVolume <volume>` with the passphrase
-   delivered via runner `stdin`.
+   `diskutil apfs unlockVolume <volume> -stdinpassphrase` with the
+   passphrase delivered via runner `stdin` (diskutil(8); MYT-632).
 2. WHEN the volume is already unlocked (probed via
    `diskutil info -plist`'s `Locked` key) THE SYSTEM SHALL skip
    execution and return

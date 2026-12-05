@@ -76,7 +76,8 @@
         successful writes.
 
     Elevation policy:
-        Write verbs honour ``config.elevated``.  Reads
+        Write verbs honour ``config.elevated``, and so does the ``cat``
+        of the aliases file inside them (D38).  Read verbs
         (``get_mta_config``, ``list_aliases``, ``get_queue_status``)
         never elevate.
 """
@@ -92,6 +93,11 @@ from ccai.sysman.common.featurebase import (
     BaseFeatureManager,
     FeatureActionResult,
     FeatureConfig,
+)
+
+from ccai.sysman.macos.writesafety import (
+    READ_FAILED_MESSAGE,
+    read_failure_means_missing,
 )
 
 
@@ -287,6 +293,34 @@ class MacosMailTransportManager(BaseFeatureManager):
     result_class = MacosMtaActionResult
     status_class = MacosMtaActionStatus
     feature_name = "mail-transport-management"
+
+    def __init__(
+        self,
+        runner,
+        config: Optional[MacosMtaManagerConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every dispatch.
+            :param config: Manager configuration.  Defaults to a fresh
+                           :class:`MacosMtaManagerConfig`.
+                           A plain :class:`FeatureConfig` is accepted
+                           as well: its ``dry_run`` and ``elevated``
+                           flags are carried over to a typed config
+                           holding the feature defaults.
+        """
+        if config is None:
+            config = MacosMtaManagerConfig()
+        elif (
+            isinstance(config, FeatureConfig)
+            and not isinstance(config, MacosMtaManagerConfig)
+        ):
+            config = MacosMtaManagerConfig(
+                dry_run=config.dry_run,
+                elevated=config.elevated,
+            )
+
+        super().__init__(runner=runner, config=config)
+        return
 
     # ------------------------------------------------------------------
     # Read verbs
@@ -527,7 +561,16 @@ class MacosMailTransportManager(BaseFeatureManager):
         path = self._typed_config().aliases_file
         write_command = [_TEE, path]
 
-        existing = self._read_file(path=path)
+        existing, read_failure = self._read_for_write(path=path)
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                run_result=read_failure,
+                detail="add_alias:{}".format(local),
+                path=path,
+                local=local,
+            )
+            return failed
+
         existing_content = "" if existing is None else existing
         existing_aliases = _parse_aliases_file(content=existing_content)
 
@@ -603,7 +646,16 @@ class MacosMailTransportManager(BaseFeatureManager):
         path = self._typed_config().aliases_file
         write_command = [_TEE, path]
 
-        existing = self._read_file(path=path)
+        existing, read_failure = self._read_for_write(path=path)
+        if read_failure is not None:
+            failed = self._build_read_failure(
+                run_result=read_failure,
+                detail="remove_alias:{}".format(local),
+                path=path,
+                local=local,
+            )
+            return failed
+
         if existing is None:
             skipped = self._build_result(
                 status=MacosMtaActionStatus.SKIPPED,
@@ -770,6 +822,75 @@ class MacosMailTransportManager(BaseFeatureManager):
             rtnval: Optional[str] = None
             return rtnval
         rtnval = run_result.stdout
+        return rtnval
+
+    def _read_for_write(self, *, path: str) -> tuple:
+        """
+            Read the file a write verb is about to rewrite.
+
+            Unlike :meth:`_read_file` this tells a missing file apart
+            from a read that failed for another reason (permission
+            denied, transport failure): only the former may be treated
+            as an empty starting point, because the verb writes the
+            whole file back.
+
+            The read feeds the write, so it runs with the write's
+            elevation (D38); read verbs never elevate.
+
+            :param path: The absolute path to read.
+
+            :returns: ``(content, failure)``.  ``content`` is the file
+                      text, or ``None`` when the file is missing.
+                      ``failure`` is the failed ``RunResult`` when the
+                      current content could not be determined, else
+                      ``None``.
+        """
+        command = [_CAT, path]
+        run_result = self._runner.run(
+            list(command), elevated=self._config.elevated,
+        )
+        if run_result.exit_code == 0:
+            rtnval = (run_result.stdout, None)
+            return rtnval
+        if read_failure_means_missing(run_result=run_result):
+            rtnval = (None, None)
+            return rtnval
+        rtnval = (None, run_result)
+        return rtnval
+
+    def _build_read_failure(
+        self,
+        *,
+        run_result,
+        detail: str,
+        path: str,
+        local: Optional[str],
+    ) -> MacosMtaActionResult:
+        """
+            Build the ``FAILED`` result for a write verb whose read of
+            the current file content failed.  Nothing is written.
+
+            :param run_result: The failed read's ``RunResult``.
+            :param detail: Short identifier of the verb and target.
+            :param path: The file that could not be read.
+            :param local: Alias local name, when applicable.
+
+            :returns: The :class:`MacosMtaActionResult`.
+        """
+        stderr_text = run_result.stderr
+        if stderr_text is None or len(stderr_text.strip()) == 0:
+            stderr_text = READ_FAILED_MESSAGE
+
+        rtnval = MacosMtaActionResult(
+            status=MacosMtaActionStatus.FAILED,
+            detail=detail,
+            exit_code=run_result.exit_code,
+            stdout=run_result.stdout,
+            stderr=stderr_text,
+            command=[_CAT, path],
+            local=local,
+            setting=None,
+        )
         return rtnval
 
     def _build_result(

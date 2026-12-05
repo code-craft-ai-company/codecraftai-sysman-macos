@@ -65,6 +65,14 @@
         so the password never leaks into audit captures.  This
         mirrors the redaction pattern established by
         :class:`MacosUserGroupManager`.
+
+        Known exposure, kept by decision (MYT-247, D38): while the
+        command runs, the password is visible on the process list
+        (``ps``) and in sudo's log.  dsconfigad(8) prompts for the
+        password when ``-password`` is omitted but does not say
+        whether the prompt reads stdin or the terminal, so no stdin
+        route can be verified without a macOS host.  The argv stays
+        as it is until a macOS run confirms a stdin route.
 """
 
 import os

@@ -867,3 +867,59 @@ def test_user_info_dataclass_shape():
     )
     testbase.assert_equal(info.username, "alice")
     return
+
+
+# ----------------------------------------------------------------------
+# MYT-636: nested afp / smb sub-blocks belong to their share
+# ----------------------------------------------------------------------
+
+
+_SHARING_LIST_NESTED = (
+    "List of Share Points\n"
+    "name:\t\tPublic\n"
+    "path:\t\t/Users/alice/Public\n"
+    "\tafp:\t{\n"
+    "\t\tname:\tAlice's Public Folder\n"
+    "\t\tshared:\t0\n"
+    "\t\tguest access:\t0\n"
+    "\t\tinherit perms:\t0\n"
+    "\t}\n"
+    "\tsmb:\t{\n"
+    "\t\tname:\tAlice's Public Folder\n"
+    "\t\tshared:\t1\n"
+    "\t\tguest access:\t1\n"
+    "\t\tread-only:\t0\n"
+    "\t\tsealed:\t0\n"
+    "\t}\n"
+    "name:\t\tArchive\n"
+    "path:\t\t/Users/Shared/archive\n"
+    "\tafp:\t{\n"
+    "\t\tname:\tArchive\n"
+    "\t\tshared:\t1\n"
+    "\t\tguest access:\t1\n"
+    "\t\tinherit perms:\t0\n"
+    "\t}\n"
+    "\tsmb:\t{\n"
+    "\t\tname:\tArchive\n"
+    "\t\tshared:\t0\n"
+    "\t\tguest access:\t0\n"
+    "\t\tread-only:\t0\n"
+    "\t\tsealed:\t0\n"
+    "\t}\n"
+)
+
+
+def test_parse_sharing_list_output_keeps_sub_blocks_with_their_share():
+    """
+        MYT-636: a ``name:`` line inside the ``afp`` / ``smb``
+        sub-block does not start a new share, the SMB flags are read
+        from the ``smb`` sub-block, and a share that is not exposed
+        over SMB is dropped.
+    """
+    parsed = _parse_sharing_list_output(text=_SHARING_LIST_NESTED)
+
+    testbase.assert_equal(len(parsed), 1)
+    testbase.assert_equal(parsed[0].name, "Public")
+    testbase.assert_equal(parsed[0].path, "/Users/alice/Public")
+    testbase.assert_equal(parsed[0].guest_ok, True)
+    return

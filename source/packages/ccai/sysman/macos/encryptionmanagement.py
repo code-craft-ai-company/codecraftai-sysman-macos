@@ -12,14 +12,18 @@
         * **FileVault (boot volume).**  The macOS boot volume is
           encrypted via the ``fdesetup`` command.  ``fdesetup enable
           -user <user>`` enables FileVault for an existing user;
-          ``fdesetup disable`` decrypts it.  Status, recovery-key
-          rotation, and recovery-key retrieval all go through
-          ``fdesetup``.  The boot volume's APFS volume role is
+          ``fdesetup disable`` decrypts it.  Status and recovery-key
+          rotation go through ``fdesetup``; fdesetup(8) shows a
+          personal recovery key only when it creates one, so
+          ``backup_recovery_key`` returns FAILED (not supported) and
+          ``rotate_key`` writes the new key from ``changerecovery
+          -personal -inputplist -outputplist`` 0600 (MYT-632).  The boot volume's APFS volume role is
           ``"System"`` or ``"Data"``; in either case ``fdesetup`` is
           the right tool.
         * **APFS data volumes.**  Non-boot APFS volumes encrypt via
           ``diskutil apfs encryptVolume <volume> -user <user>
-          -passphrase <pw>`` (passphrase via stdin, not on argv).
+          -stdinpassphrase`` (passphrase via stdin, not on argv;
+          diskutil(8)).
           Status comes from ``diskutil info <volume>`` (the
           ``FileVault: Yes/No`` line).  Decryption is
           ``diskutil apfs decryptVolume <volume>``.  Unlock for a
@@ -46,10 +50,9 @@
           place); guarded by ``config.allow_destructive``.
         * ``unlock_volume`` — skipped when ``diskutil info`` shows
           ``Encrypted: Yes`` and ``Locked: No``.
-        * ``rotate_key`` and ``backup_recovery_key`` — unconditional;
-          rotation always changes the recorded recovery key, and a
-          recovery-key dump at the time the operator asks for one is
-          the value proposition of the verb.
+        * ``rotate_key`` — unconditional; it creates a new personal
+          recovery key.  ``backup_recovery_key`` always returns
+          FAILED (fdesetup(8) cannot print the existing key).
 
     Elevation policy:
         Every write verb honours ``config.elevated``.  Reads
@@ -62,9 +65,10 @@
         passphrase flows through the runner's ``stdin`` parameter so
         the recorded ``command`` field on every result preserves
         audit fidelity without leaking secrets.  ``fdesetup`` and
-        ``diskutil apfs`` both accept ``-stdinpass`` (FileVault) or
-        a stdin prompt (``diskutil`` reads passphrases from stdin
-        when the ``-passphrase`` flag is omitted).
+        ``diskutil apfs`` read credentials from stdin
+        (``fdesetup ... -inputplist``; ``diskutil apfs ...
+        -stdinpassphrase``, fdesetup(8) / diskutil(8)).  Recovery
+        keys are written 0600 and never returned on a result.
 
     Destructive operations:
         ``disable_encryption`` on a DATA volume is destructive
@@ -115,6 +119,11 @@ _DESTRUCTIVE_GUARD_DETAIL = "destructive_operation_requires_explicit_confirm"
 # APFS both use ``aes-xts`` under the hood; the default exists so
 # cross-OS coordinators can render a non-empty cipher field.
 _DEFAULT_CIPHER = "aes-xts"
+
+
+# Marker that replaces the personal recovery key in a result's stdout
+# / stderr once the key has been written to ``recovery_key_path``.
+_RECOVERY_KEY_MARKER = "<recovery-key-redacted>"
 
 
 # Conventional path to the macOS boot volume.  The contract permits
@@ -227,7 +236,9 @@ class MacosEncryptionSpec:
                      binding.  REQUIRED for boot volumes
                      (``fdesetup enable -user <user>``); REQUIRED for
                      data volumes (``-user <user>`` on
-                     ``diskutil apfs encryptVolume``).
+                     ``diskutil apfs encryptVolume``, where
+                     diskutil(8) expects ``disk`` or a
+                     cryptographic-user UUID).
     """
     cipher: Optional[str] = None
     key_size: Optional[int] = None
@@ -415,6 +426,8 @@ class MacosEncryptionManager(BaseFeatureManager):
         self,
         volume: str,
         spec: MacosEncryptionSpec,
+        *,
+        recovery_key_path: Optional[str] = None,
     ) -> MacosEncryptionActionResult:
         """
             Enable FileVault (boot) or APFS encryption (data) on
@@ -422,23 +435,48 @@ class MacosEncryptionManager(BaseFeatureManager):
 
             For the boot volume::
 
-                fdesetup enable -user <user> -inputplist
+                fdesetup enable -user <user> -inputplist [-outputplist]
 
-            with an XML plist on stdin carrying the user's password
-            and the personal-recovery flag.  ``fdesetup`` returns the
-            generated personal recovery key on stdout.
+            with an XML plist on stdin carrying the user's password.
+            ``fdesetup`` prints the generated personal recovery key on
+            stdout.
+
+            Without ``recovery_key_path`` the stdout is returned
+            unchanged: the result then CONTAINS THE PERSONAL RECOVERY
+            KEY and is sensitive (it reaches every consumer of the
+            result).  With ``recovery_key_path`` (boot only, D39)
+            ``-outputplist`` is added; fdesetup(8) documents that it
+            prints the recovery key information as a plist, whose
+            ``RecoveryKey`` string is written to ``recovery_key_path``
+            with mode 0600 (``touch`` / ``chmod 600`` / ``dd``, as
+            :meth:`rotate_key`) and replaced by
+            ``<recovery-key-redacted>`` in the result's stdout and
+            stderr.  When the output carries no recognisable
+            ``RecoveryKey`` the raw stdout is kept and the result is
+            FAILED (``recovery_key_not_recognised``); when the file
+            cannot be written the result is FAILED
+            (``recovery_key_write_failed``) with the key still
+            redacted (FileVault is on either way; the user's password
+            still unlocks, and :meth:`rotate_key` issues a new key).
 
             For a data volume::
 
                 diskutil apfs encryptVolume <volume> -user <user>
+                    -stdinpassphrase
 
-            with the passphrase delivered via runner stdin.
+            with the passphrase delivered via runner stdin (diskutil(8)
+            reads stdin only with ``-stdinpassphrase``; otherwise it
+            prompts on the terminal).  diskutil(8): ``-user`` takes
+            ``disk`` or a cryptographic-user UUID.
 
             Idempotent: when the volume is already encrypted the
             operation returns ``SKIPPED``.
 
             :param volume: Mount point or device path.
             :param spec: The :class:`MacosEncryptionSpec`.
+            :param recovery_key_path: Optional destination for the
+                                      personal recovery key (boot
+                                      volume only).
 
             :returns: The :class:`MacosEncryptionActionResult`.
         """
@@ -451,11 +489,14 @@ class MacosEncryptionManager(BaseFeatureManager):
                 "-user", spec.user or "",
                 "-inputplist",
             ]
+            if recovery_key_path is not None:
+                command.append("-outputplist")
         else:
             command = [
                 _DISKUTIL, "apfs", "encryptVolume",
                 volume,
                 "-user", spec.user or "",
+                "-stdinpassphrase",
             ]
 
         if self._config.dry_run:
@@ -468,6 +509,24 @@ class MacosEncryptionManager(BaseFeatureManager):
                 detail=volume,
             )
             return dry
+
+        if recovery_key_path is not None and (
+            kind == MacosEncryptionVolumeKind.DATA
+            or len(recovery_key_path) == 0
+        ):
+            failed = self._build_result(
+                status=MacosEncryptionActionStatus.FAILED,
+                command=command,
+                volume=volume,
+                device=device_path,
+                requires_reboot=False,
+                detail="recovery_key_path_invalid",
+                stderr=(
+                    "recovery_key_path must be a non-empty path and "
+                    "applies to the boot volume only (fdesetup)"
+                ),
+            )
+            return failed
 
         if spec.passphrase is None:
             failed = self._build_result(
@@ -523,7 +582,83 @@ class MacosEncryptionManager(BaseFeatureManager):
             device=device_path,
             requires_reboot=requires_reboot,
         )
+        if (
+            recovery_key_path is not None
+            and rtnval.status == MacosEncryptionActionStatus.SUCCESS
+        ):
+            rtnval = self._capture_enable_recovery_key(
+                result=rtnval, path=recovery_key_path,
+            )
         return rtnval
+
+    def _capture_enable_recovery_key(
+        self,
+        *,
+        result: MacosEncryptionActionResult,
+        path: str,
+    ) -> MacosEncryptionActionResult:
+        """
+            Write the recovery key from a successful ``fdesetup enable
+            ... -outputplist`` to ``path`` (0600) and redact it from
+            the result (D39).
+
+            Matching is conservative: only a non-empty ``RecoveryKey``
+            string in the stdout plist (fdesetup(8) ``-outputplist``)
+            counts.  Anything else keeps the raw stdout and returns
+            FAILED ``recovery_key_not_recognised``.
+
+            :param result: The SUCCESS result of the enable dispatch.
+            :param path: Destination of the recovery key.
+
+            :returns: ``result`` with the key redacted (SUCCESS), or a
+                      FAILED variant.
+        """
+        output = _parse_plist_dict(output=result.stdout or "")
+        recovery_key = None
+        if output is not None:
+            recovery_key = output.get("RecoveryKey")
+        if not isinstance(recovery_key, str) or len(recovery_key.strip()) == 0:
+            result.status = MacosEncryptionActionStatus.FAILED
+            result.detail = "recovery_key_not_recognised"
+            result.stderr = (
+                "FileVault was enabled but no RecoveryKey was recognised "
+                "in the fdesetup output; nothing was written to {} and "
+                "the raw output is kept on stdout".format(path)
+            )
+            return result
+
+        recovery_key = recovery_key.strip()
+        failure = self._write_recovery_key_file(
+            recovery_key=recovery_key,
+            path=path,
+            elevated=bool(self._config.elevated),
+        )
+        result.stdout = (result.stdout or "").replace(
+            recovery_key, _RECOVERY_KEY_MARKER,
+        )
+        if result.stderr is not None:
+            result.stderr = result.stderr.replace(
+                recovery_key, _RECOVERY_KEY_MARKER,
+            )
+        if failure is not None:
+            step_command, step_result = failure
+            result.status = MacosEncryptionActionStatus.FAILED
+            result.detail = "recovery_key_write_failed"
+            result.exit_code = step_result.exit_code
+            result.stderr = (
+                "FileVault was enabled but writing the recovery key to "
+                "{} failed ({}): {}; the key is redacted, run rotate_key "
+                "for a new one".format(
+                    path, step_command[0],
+                    (step_result.stderr or "").replace(
+                        recovery_key, _RECOVERY_KEY_MARKER,
+                    ),
+                )
+            )
+            return result
+
+        result.detail = path
+        return result
 
     def disable_encryption(
         self,
@@ -615,63 +750,49 @@ class MacosEncryptionManager(BaseFeatureManager):
     def rotate_key(
         self,
         volume: str,
+        *,
+        user: Optional[str] = None,
+        passphrase: Optional[str] = None,
+        recovery_key_path: Optional[str] = None,
     ) -> MacosEncryptionActionResult:
         """
-            Rotate the recovery key on ``volume``.
+            Rotate the personal recovery key on ``volume`` and save
+            the new key to ``recovery_key_path``.
 
-            Boot path::
+            Boot path (fdesetup(8) ``changerecovery``)::
 
-                fdesetup changerecovery -personal
+                fdesetup changerecovery -personal -inputplist -outputplist
 
-            ``fdesetup`` returns the new personal recovery key on
-            stdout.  Data-volume rotation is a limited surface on
-            macOS (``diskutil apfs`` does not expose a
-            change-passphrase verb that does not require both old and
-            new keys); the manager dispatches the same fdesetup
-            command and returns FAILED for data-volume calls until a
-            future enhancement lands.
+            with an XML plist on stdin carrying ``Username`` /
+            ``Password`` of a FileVault-enabled user (``-inputplist``;
+            the verb needs credentials and would otherwise prompt).
+            ``-outputplist`` prints the new key as ``RecoveryKey`` in
+            a plist on stdout; the key is written to
+            ``recovery_key_path`` with mode 0600 (see
+            :meth:`_save_recovery_key`) and is never put on the
+            result's ``stdout``.  fdesetup(8) shows a personal key
+            only when ``enable`` or ``changerecovery`` creates it, so
+            a path is required: without one the new key would be
+            lost.
 
-            :param volume: Mount point or device path.
+            Data-volume rotation is not supported on macOS; the
+            manager returns FAILED for data-volume calls.
+
+            :param volume: Mount point or device path (boot only).
+            :param user: FileVault-enabled macOS user (REQUIRED).
+            :param passphrase: That user's password (REQUIRED); sent on
+                               stdin only.
+            :param recovery_key_path: Destination for the new key
+                                      (REQUIRED).
 
             :returns: The :class:`MacosEncryptionActionResult`.
         """
-        kind = self._classify_volume(volume=volume)
-        device_path = self._resolve_device(volume=volume)
-
-        command = [_FDESETUP, "changerecovery", "-personal"]
-
-        if self._config.dry_run:
-            dry = self._build_result(
-                status=MacosEncryptionActionStatus.DRY_RUN,
-                command=command,
-                volume=volume,
-                device=device_path,
-                requires_reboot=False,
-                detail=volume,
-            )
-            return dry
-
-        if kind == MacosEncryptionVolumeKind.DATA:
-            failed = self._build_result(
-                status=MacosEncryptionActionStatus.FAILED,
-                command=command,
-                volume=volume,
-                device=device_path,
-                requires_reboot=False,
-                detail="rotate_key_unsupported_for_data_volume_on_macos",
-                stderr=(
-                    "rotate_key is only supported for the boot volume "
-                    "on macOS"
-                ),
-            )
-            return failed
-
-        rtnval = self._dispatch_encryption_write(
-            command=command,
-            stdin=None,
+        rtnval = self._change_personal_recovery_key(
             volume=volume,
-            device=device_path,
-            requires_reboot=False,
+            user=user,
+            passphrase=passphrase,
+            path=recovery_key_path,
+            verb="rotate_key",
         )
         return rtnval
 
@@ -681,37 +802,71 @@ class MacosEncryptionManager(BaseFeatureManager):
         path: str,
     ) -> MacosEncryptionActionResult:
         """
-            Back up the recovery key for ``volume`` to ``path``.
+            Not supported on macOS: always returns FAILED and runs
+            nothing.
 
-            Boot path::
+            fdesetup(8) has no verb that prints the existing personal
+            recovery key (there is no ``showrecoverykey``); a personal
+            key is shown only when ``enable`` or ``changerecovery``
+            creates it.  Capturing a key here would mean rotating it,
+            which silently invalidates a key already escrowed
+            elsewhere, so this verb refuses.  Use :meth:`rotate_key`,
+            which creates a new personal recovery key and writes it
+            0600 to its ``recovery_key_path`` (MYT-632).
 
-                fdesetup showrecoverykey
+            :param volume: Mount point or device path.
+            :param path: Destination the caller asked for (unused).
 
-            ``fdesetup showrecoverykey`` prints the personal recovery
-            key to stdout (when one exists).  This verb captures
-            stdout from the runner result and persists it to ``path``
-            via the runner using ``tee``::
+            :returns: FAILED with
+                      ``detail="backup_recovery_key_not_supported_on_macos"``
+                      and an explanatory ``stderr``.
+        """
+        device_path = self._resolve_device(volume=volume)
+        rtnval = self._build_result(
+            status=MacosEncryptionActionStatus.FAILED,
+            command=[],
+            volume=volume,
+            device=device_path,
+            requires_reboot=False,
+            detail="backup_recovery_key_not_supported_on_macos",
+            stderr=(
+                "macOS cannot reveal the current personal recovery key "
+                "(fdesetup has no verb for it); use rotate_key, which "
+                "creates a new personal recovery key and writes it 0600 "
+                "to its recovery_key_path"
+            ),
+        )
+        return rtnval
 
-                tee <path>
+    def _change_personal_recovery_key(
+        self,
+        *,
+        volume: str,
+        user: Optional[str],
+        passphrase: Optional[str],
+        path: Optional[str],
+        verb: str,
+    ) -> MacosEncryptionActionResult:
+        """
+            Run ``fdesetup changerecovery -personal -inputplist
+            -outputplist`` and save the new key 0600 to ``path``
+            (used by :meth:`rotate_key`).
 
-            with the recovery-key string on stdin.  The manager
-            never holds the recovery key in a Python-string variable
-            beyond the local frame.
-
-            Data-volume backup is not supported by macOS native
-            tooling; the manager returns FAILED for data-volume
-            calls.
-
-            :param volume: Mount point or device path (boot only).
-            :param path: Destination filesystem path for the
-                         recovery-key file.
+            :param volume: Mount point or device path.
+            :param user: FileVault-enabled user.
+            :param passphrase: That user's password.
+            :param path: Destination of the new key.
+            :param verb: Calling verb name, used in messages.
 
             :returns: The :class:`MacosEncryptionActionResult`.
         """
         kind = self._classify_volume(volume=volume)
         device_path = self._resolve_device(volume=volume)
 
-        command = [_FDESETUP, "showrecoverykey"]
+        command = [
+            _FDESETUP, "changerecovery", "-personal",
+            "-inputplist", "-outputplist",
+        ]
 
         if self._config.dry_run:
             dry = self._build_result(
@@ -720,7 +875,7 @@ class MacosEncryptionManager(BaseFeatureManager):
                 volume=volume,
                 device=device_path,
                 requires_reboot=False,
-                detail=path,
+                detail=path if path is not None else volume,
             )
             return dry
 
@@ -731,21 +886,52 @@ class MacosEncryptionManager(BaseFeatureManager):
                 volume=volume,
                 device=device_path,
                 requires_reboot=False,
-                detail="backup_recovery_key_unsupported_for_data_volume_on_macos",
+                detail="{}_unsupported_for_data_volume_on_macos".format(verb),
                 stderr=(
-                    "backup_recovery_key is only supported for the boot "
-                    "volume on macOS"
+                    "{} is only supported for the boot volume on "
+                    "macOS".format(verb)
                 ),
             )
             return failed
 
-        if self._config.elevated:
-            run_elevated = True
-        else:
-            run_elevated = False
+        if (
+            user is None or len(user) == 0
+            or passphrase is None or len(passphrase) == 0
+        ):
+            failed = self._build_result(
+                status=MacosEncryptionActionStatus.FAILED,
+                command=command,
+                volume=volume,
+                device=device_path,
+                requires_reboot=False,
+                detail="credentials_required",
+                stderr=(
+                    "{} needs user and passphrase: fdesetup "
+                    "changerecovery reads them from -inputplist".format(verb)
+                ),
+            )
+            return failed
 
+        if path is None or len(path) == 0:
+            failed = self._build_result(
+                status=MacosEncryptionActionStatus.FAILED,
+                command=command,
+                volume=volume,
+                device=device_path,
+                requires_reboot=False,
+                detail="recovery_key_path_required",
+                stderr=(
+                    "{} needs a recovery_key_path: fdesetup shows the "
+                    "new personal recovery key only once".format(verb)
+                ),
+            )
+            return failed
+
+        run_elevated = bool(self._config.elevated)
         run_result = self._runner.run(
-            list(command), elevated=run_elevated, stdin=None,
+            list(command),
+            elevated=run_elevated,
+            stdin=_build_fdesetup_inputplist(user=user, passphrase=passphrase),
         )
         if run_result.exit_code != 0:
             failed = self._build_result(
@@ -754,37 +940,137 @@ class MacosEncryptionManager(BaseFeatureManager):
                 volume=volume,
                 device=device_path,
                 requires_reboot=False,
-                detail="fdesetup_showrecoverykey_failed",
+                detail="fdesetup_changerecovery_failed",
                 stderr=run_result.stderr,
             )
             failed.exit_code = run_result.exit_code
-            failed.stdout = run_result.stdout
             return failed
 
-        recovery_key_text = run_result.stdout.strip()
-        tee_command = ["tee", path]
-        tee_result = self._runner.run(
-            list(tee_command),
-            elevated=run_elevated,
-            stdin=recovery_key_text,
-        )
+        output = _parse_plist_dict(output=run_result.stdout)
+        recovery_key = None
+        if output is not None:
+            recovery_key = output.get("RecoveryKey")
+        if not isinstance(recovery_key, str) or len(recovery_key) == 0:
+            failed = self._build_result(
+                status=MacosEncryptionActionStatus.FAILED,
+                command=command,
+                volume=volume,
+                device=device_path,
+                requires_reboot=False,
+                detail="recovery_key_not_in_output_plist",
+                stderr=(
+                    "fdesetup changerecovery succeeded but printed no "
+                    "RecoveryKey; the new key was not saved"
+                ),
+            )
+            failed.exit_code = run_result.exit_code
+            return failed
 
-        if tee_result.exit_code == 0:
-            mapped_status = MacosEncryptionActionStatus.SUCCESS
-        else:
-            mapped_status = MacosEncryptionActionStatus.FAILED
-
-        rtnval = MacosEncryptionActionResult(
-            status=mapped_status,
-            detail=path,
-            exit_code=tee_result.exit_code,
-            stdout=tee_result.stdout,
-            stderr=tee_result.stderr,
-            command=list(command),
+        rtnval = self._save_recovery_key(
+            command=command,
+            recovery_key=recovery_key,
+            path=path,
             volume=volume,
             device=device_path,
+            elevated=run_elevated,
+        )
+        return rtnval
+
+    def _save_recovery_key(
+        self,
+        *,
+        command: list,
+        recovery_key: str,
+        path: str,
+        volume: str,
+        device: Optional[str],
+        elevated: bool,
+    ) -> MacosEncryptionActionResult:
+        """
+            Write ``recovery_key`` to ``path`` with mode 0600 (see
+            :meth:`_write_recovery_key_file`) and build the
+            rotate_key result, which never carries the key.
+
+            :param command: The fdesetup argv, recorded on the result.
+            :param recovery_key: The new personal recovery key.
+            :param path: Destination file.
+            :param volume: Volume the key belongs to.
+            :param device: Resolved device path.
+            :param elevated: Elevation of the writes.
+
+            :returns: SUCCESS, or FAILED naming the step that failed.
+        """
+        failure = self._write_recovery_key_file(
+            recovery_key=recovery_key, path=path, elevated=elevated,
+        )
+        if failure is not None:
+            step_command, step_result = failure
+            failed = self._build_result(
+                status=MacosEncryptionActionStatus.FAILED,
+                command=command,
+                volume=volume,
+                device=device,
+                requires_reboot=False,
+                detail="recovery_key_write_failed",
+                stderr=(
+                    "the recovery key was rotated but writing {} "
+                    "failed ({}): {}".format(
+                        path, step_command[0], step_result.stderr,
+                    )
+                ),
+            )
+            failed.exit_code = step_result.exit_code
+            return failed
+
+        rtnval = MacosEncryptionActionResult(
+            status=MacosEncryptionActionStatus.SUCCESS,
+            detail=path,
+            exit_code=0,
+            stdout="",
+            stderr="",
+            command=list(command),
+            volume=volume,
+            device=device,
             requires_reboot=False,
         )
+        return rtnval
+
+    def _write_recovery_key_file(
+        self,
+        *,
+        recovery_key: str,
+        path: str,
+        elevated: bool,
+    ) -> Optional[tuple]:
+        """
+            Write ``recovery_key`` to ``path`` with mode 0600:
+            ``touch <path>``, ``chmod 600 <path>``, then ``dd
+            of=<path>`` with the key on stdin.  The key is written
+            only after the mode is 0600, and dd(1) writes it to the
+            file, not to stdout.  (``install -m 600 /dev/stdin`` is
+            not used: the BSD install(1) copies regular files and
+            refuses a pipe.)
+
+            :param recovery_key: The personal recovery key.
+            :param path: Destination file.
+            :param elevated: Elevation of the writes.
+
+            :returns: ``None`` on success, else ``(step_command,
+                      step_result)`` of the step that failed.
+        """
+        steps = [
+            (["touch", path], None),
+            (["chmod", "600", path], None),
+            (["dd", "of={}".format(path)], recovery_key + "\n"),
+        ]
+        for step_command, step_stdin in steps:
+            step_result = self._runner.run(
+                list(step_command), elevated=elevated, stdin=step_stdin,
+            )
+            if step_result.exit_code != 0:
+                rtnval: Optional[tuple] = (step_command, step_result)
+                return rtnval
+        rtnval = None
         return rtnval
 
     def unlock_volume(
@@ -797,13 +1083,11 @@ class MacosEncryptionManager(BaseFeatureManager):
 
             Dispatches::
 
-                diskutil apfs unlockVolume <volume>
+                diskutil apfs unlockVolume <volume> -stdinpassphrase
 
-            with the passphrase delivered via runner stdin
-            (``diskutil`` reads the passphrase interactively when
-            ``-passphrase`` is omitted; the runner pipes the passphrase
-            on stdin to satisfy that prompt without ever placing the
-            value on argv).
+            with the passphrase delivered via runner stdin (diskutil(8):
+            ``-stdinpassphrase`` reads it from stdin; without it
+            diskutil prompts on the terminal), never on argv.
 
             Boot-volume unlock is implicit (the volume is unlocked
             by the bootloader / SecureToken flow); calling
@@ -821,7 +1105,9 @@ class MacosEncryptionManager(BaseFeatureManager):
         kind = self._classify_volume(volume=volume)
         device_path = self._resolve_device(volume=volume)
 
-        command = [_DISKUTIL, "apfs", "unlockVolume", volume]
+        command = [
+            _DISKUTIL, "apfs", "unlockVolume", volume, "-stdinpassphrase",
+        ]
 
         if self._config.dry_run:
             dry = self._build_result(

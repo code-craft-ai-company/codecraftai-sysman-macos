@@ -21,11 +21,11 @@ all three implementations side-by-side.
 The macOS branch differs from the Linux LVM branch in one structurally
 important way: APFS volumes share their container's free space
 **dynamically**.  There is no per-volume hard allocation; every
-volume's effective ceiling moves with the container's free pool.  The
-implementation makes this explicit by having `resize_volume` resize the
-*container* (`diskutil apfs resizeContainer`) for APFS volumes,
-documenting that every sibling volume's effective ceiling moves with
-the call.  See § "APFS Shared Sizing" below.
+volume's effective ceiling moves with the container's free pool.
+`resize_volume` therefore refuses APFS volumes (MYT-192) and the
+container is resized with the separately named `resize_container`
+verb (`diskutil apfs resizeContainer`), whose result states that every
+volume shares the new size.  See § "APFS Shared Sizing" below.
 
 ---
 
@@ -107,13 +107,14 @@ configuration.
 |---|---|---|
 | `list_disks` | `() → list[MacosDiskInfo]` | `diskutil list -plist physical \| plutil -convert json` |
 | `list_volumes` | `() → list[MacosVolumeInfo]` | `diskutil apfs list -plist` (APFS) merged with `diskutil list -plist` (HFS+ / MS-DOS) |
-| `create_volume` | `(spec) → MacosStorageActionResult` | `diskutil apfs addVolume <container> <fs> <name> -size <bytes>B` |
+| `create_volume` | `(spec) → MacosStorageActionResult` | `diskutil apfs addVolume <container> <fs> <name> [-quota <bytes>B]` |
 | `delete_volume` | `(volume_id) → MacosStorageActionResult` | `diskutil apfs deleteVolume <volume_id>` with data-loss advisory |
-| `resize_volume` | `(volume_id, size_bytes) → MacosStorageActionResult` | `diskutil apfs resizeContainer <container> <bytes>B` for APFS; `diskutil resizeVolume <volume_id> <bytes>B` for HFS+ |
-| `create_pool` | `(spec) → MacosStorageActionResult` | `diskutil apfs createContainer <disks...>` |
+| `resize_volume` | `(volume_id, size_bytes) → MacosStorageActionResult` | `FAILED` for APFS volumes (MYT-192); `diskutil resizeVolume <volume_id> <bytes>B` for HFS+ |
+| `resize_container` | `(container_id, size_bytes) → MacosStorageActionResult` | `diskutil apfs resizeContainer <container> <bytes>B` |
+| `create_pool` | `(spec) → MacosStorageActionResult` | `diskutil apfs createContainer <disk>` (one device) |
 | `delete_pool` | `(pool_name) → MacosStorageActionResult` | `diskutil apfs deleteContainer <pool_name>` with data-loss advisory |
-| `add_to_pool` | `(pool_name, disk_id) → MacosStorageActionResult` | `diskutil apfs resizeContainer <pool> 0 <disk>` |
-| `remove_from_pool` | `(pool_name, disk_id) → MacosStorageActionResult` | `diskutil apfs resizeContainer <pool> 0 -none <disk>` with data-loss advisory |
+| `add_to_pool` | `(pool_name, disk_id) → MacosStorageActionResult` | `FAILED` "not supported on APFS" (MYT-638) |
+| `remove_from_pool` | `(pool_name, disk_id) → MacosStorageActionResult` | `FAILED` "not supported on APFS" (MYT-638) |
 | `get_volume_info` | `(volume_id) → MacosVolumeInfo \| None` | indexed lookup over `list_volumes()` |
 | `get_disk_info` | `(disk_id) → MacosDiskInfo \| None` | indexed lookup over `list_disks()` |
 
@@ -172,7 +173,7 @@ class MacosDiskInfo:
 class MacosVolumeInfo:
     id: str                        # "disk1s2"
     name: str                      # APFS volume name
-    size_bytes: int                # CapacityCeiling
+    size_bytes: int                # CapacityQuota (MYT-638)
     used_bytes: int | None         # CapacityInUse
     filesystem: str | None         # "apfs", "hfs", ...
     mount_point: str | None
@@ -208,14 +209,15 @@ class MacosStorageQueryError(Exception):
 |---|---|---|
 | `list_disks` | `diskutil list -plist physical` + `plutil -convert json` | n/a |
 | `list_volumes` | `diskutil apfs list -plist` + `diskutil list -plist` (both via plutil) | n/a |
-| `create_volume` | `diskutil apfs addVolume <container> <fs> <name> -size <bytes>B` | APFS volume name in container |
+| `create_volume` | `diskutil apfs addVolume <container> <fs> <name> [-quota <bytes>B]` | APFS volume name in container |
 | `delete_volume` | `diskutil apfs deleteVolume <volume_id>` | volume id absence |
-| `resize_volume` (APFS) | `diskutil apfs resizeContainer <container> <bytes>B` | size match within 1 MiB |
+| `resize_volume` (APFS) | none: `FAILED` (MYT-192) | n/a |
+| `resize_container` | `diskutil apfs resizeContainer <container> <bytes>B` | container `CapacityCeiling` within 1 MiB |
 | `resize_volume` (HFS+) | `diskutil resizeVolume <volume_id> <bytes>B` | size match within 1 MiB |
-| `create_pool` | `diskutil apfs createContainer <disks...>` | any disk already a Physical Store |
+| `create_pool` | `diskutil apfs createContainer <disk>` (one device) | the disk already a Physical Store |
 | `delete_pool` | `diskutil apfs deleteContainer <pool>` | container reference absence |
-| `add_to_pool` | `diskutil apfs resizeContainer <pool> 0 <disk>` | disk already a Physical Store of the container |
-| `remove_from_pool` | `diskutil apfs resizeContainer <pool> 0 -none <disk>` | disk not a Physical Store of the container |
+| `add_to_pool` | none: `FAILED` (MYT-638) | n/a |
+| `remove_from_pool` | none: `FAILED` (MYT-638) | n/a |
 | `get_volume_info` | `list_volumes` lookup | n/a |
 | `get_disk_info` | `list_disks` lookup | n/a |
 
@@ -241,30 +243,26 @@ APFS volumes share their container's free space dynamically.  There is
 NO per-volume hard allocation.  This has three observable consequences
 for callers of this feature:
 
-1. `MacosVolumeInfo.size_bytes` is the volume's *ceiling*
-   (``CapacityCeiling``), not its hard allocation.  It is the maximum
-   size the volume could grow to before the container runs out of free
-   space.  Two sibling volumes can both report a 100 GB ceiling on a
-   100 GB container — they share the same 100 GB.
+1. `MacosVolumeInfo.size_bytes` is the volume's *quota*
+   (``CapacityQuota``; 0 = no quota), not a hard allocation (MYT-638:
+   ``CapacityCeiling`` is a container key; it is read from a volume
+   dict only when no ``CapacityQuota`` is present).
 
-2. `resize_volume` on an APFS volume resizes the **container**, not
-   the volume.  The implementation looks up the volume's container id
-   and dispatches `diskutil apfs resizeContainer` instead of any
-   per-volume cmdlet.  Every sibling volume's effective ceiling moves
-   with the call.  Callers that mean "shrink this volume's allocation
-   so other volumes have more room" cannot express that on APFS — the
-   abstraction is wrong-shaped for it.  Use `delete_volume` then
-   `create_volume` with a smaller size hint instead.
+2. `resize_volume` on an APFS volume returns `FAILED` and runs
+   nothing (MYT-192): diskutil(8) `apfs resizeContainer` resizes the
+   whole container shared by every volume.  The container is resized
+   explicitly with `resize_container(container_id, size_bytes)`.
 
-3. `create_volume`'s `size_bytes` is interpreted as a *quota hint*
-   (`-size <bytes>B`).  APFS will not provision the volume beyond this
-   ceiling, but the underlying allocation grows on demand.
+3. `create_volume`'s `size_bytes` is the volume quota
+   (`-quota <bytes>B`, diskutil(8) `addVolume`; omitted when 0).
+   APFS will not provision the volume beyond it, but the underlying
+   allocation grows on demand.
 
 ### Shrink-Support Matrix
 
 | Contained filesystem | Shrink support |
 |---|---|
-| APFS | Container shrink supported via `diskutil apfs resizeContainer` (the volume ceiling does not shrink — the container shrinks; volumes that have grown beyond the new container size will fail) |
+| APFS | Container shrink via `resize_container` (`diskutil apfs resizeContainer`); `resize_volume` refuses APFS volumes |
 | HFS+ | Supported via `diskutil resizeVolume <volume_id> <size>` |
 | MS-DOS / FAT32 / exFAT | NOT supported by `diskutil resizeVolume`; the implementation surfaces the failure as `FAILED` |
 | Apple_APFS partition | Resize via the container; do NOT call `diskutil resizeVolume` on a `disk0sN` whose Content is `Apple_APFS` |
@@ -277,14 +275,15 @@ for callers of this feature:
 
 | Operation | Argv |
 |---|---|
-| `create_volume` | `diskutil apfs addVolume <container> <fs> <name> -size <bytes>B` |
+| `create_volume` | `diskutil apfs addVolume <container> <fs> <name> [-quota <bytes>B]` |
 | `delete_volume` | `diskutil apfs deleteVolume <volume_id>` |
-| `resize_volume` (APFS) | `diskutil apfs resizeContainer <container> <bytes>B` |
+| `resize_volume` (APFS) | none: `FAILED` (MYT-192) |
 | `resize_volume` (HFS+) | `diskutil resizeVolume <volume_id> <bytes>B` |
-| `create_pool` | `diskutil apfs createContainer <disks...>` |
+| `resize_container` | `diskutil apfs resizeContainer <container> <bytes>B` (`0` = fill free space) |
+| `create_pool` | `diskutil apfs createContainer <disk>` (exactly one device) |
 | `delete_pool` | `diskutil apfs deleteContainer <pool>` |
-| `add_to_pool` | `diskutil apfs resizeContainer <pool> 0 <disk>` |
-| `remove_from_pool` | `diskutil apfs resizeContainer <pool> 0 -none <disk>` |
+| `add_to_pool` | none: `FAILED` "not supported on APFS" (MYT-638) |
+| `remove_from_pool` | none: `FAILED` "not supported on APFS" (MYT-638) |
 
 ### Read Commands (no elevation)
 
@@ -325,9 +324,10 @@ collect descendant mountpoints and detect Apple_APFS membership.
 The JSON shape carries a `Containers` array.  Each container dict has:
 
 * `ContainerReference` (`"disk1"`) — the cross-OS-contract pool id.
+* `CapacityCeiling` / `CapacityFree` — container size and free space
+  (read by `resize_container`).
 * `Volumes` — list of dicts with `DeviceIdentifier`, `Name`,
-  `CapacityCeiling`, `CapacityInUse`, `MountPoint`, `MountedStatus`,
-  `FilesystemType`.
+  `CapacityQuota`, `CapacityReserve`, `CapacityInUse`, `Roles`.
 * `PhysicalStores` — list of dicts with `DeviceIdentifier` (typically
   the partition that backs the container, e.g. `"disk0s2"`).
 
@@ -344,11 +344,10 @@ device id (`disk0s2` -> `disk0`).
 |---|---|---|
 | `create_volume` | APFS volume with same name in container with matching size | `diskutil apfs list` |
 | `delete_volume` | Volume id absence | `diskutil apfs list` + `diskutil list` |
-| `resize_volume` | Size matches within 1 MiB | `diskutil apfs list` |
+| `resize_volume` | Size matches within 1 MiB (HFS+ only) | `diskutil list` |
+| `resize_container` | Container `CapacityCeiling` matches within 1 MiB | `diskutil apfs list` |
 | `create_pool` | Any listed disk already a Physical Store of an existing container | `diskutil apfs list` |
 | `delete_pool` | Container reference absence | `diskutil apfs list` |
-| `add_to_pool` | Disk already a Physical Store of the container | `diskutil apfs list` |
-| `remove_from_pool` | Disk not a Physical Store of the container | `diskutil apfs list` |
 
 The 1-MiB tolerance on `create_volume` and `resize_volume` mirrors the
 Ubuntu spec's tolerance choice; APFS allocates in 4 KiB blocks but
@@ -363,7 +362,7 @@ churn on tiny rounding deltas.
 |---|---|
 | `delete_volume` | `"APFS volume <id> was deleted; all data on the volume has been destroyed"` |
 | `delete_pool` | `"APFS container <id> was deleted; every volume in the container has been destroyed"` |
-| `remove_from_pool` | `"disk <id> was removed from APFS container <pool>; the physical-store association has been wiped"` |
+| `resize_container` | `"APFS container <id> was resized; every volume in the container shares the new size"` |
 
 Advisories surface on `SUCCESS` results in both `message` and
 `detail` so callers that already index on `detail` continue to see
@@ -416,7 +415,8 @@ volumes follow, excluding partitions whose `Content` is
 
 *For any* `MacosVolumeSpec(name=N, pool=P, size_bytes=S,
 filesystem=F)`, `create_volume()` MUST dispatch
-`["diskutil", "apfs", "addVolume", P, F, N, "-size", f"{S}B"]`.
+`["diskutil", "apfs", "addVolume", P, F, N, "-quota", f"{S}B"]`
+(no `-quota` pair when `S` is 0; MYT-638).
 
 **Validates: Requirements 3.1**
 
@@ -450,12 +450,13 @@ MUST contain the substring `"destroyed"`.
 
 **Validates: Requirements 4.3**
 
-### Property 9: resize_volume APFS Routes to Container
+### Property 9: resize_volume Refuses APFS Volumes
 
 *For any* APFS volume id whose container reference is `C`,
-`resize_volume(V, S)` MUST dispatch
-`["diskutil", "apfs", "resizeContainer", C, f"{S}B"]` — NOT a
-per-volume resize cmdlet.
+`resize_volume(V, S)` MUST return FAILED (message naming
+`resize_container`) and dispatch nothing (MYT-192).
+`resize_container(C, S)` MUST dispatch
+`["diskutil", "apfs", "resizeContainer", C, f"{S}B"]`.
 
 **Validates: Requirements 5.1**
 
@@ -476,8 +477,9 @@ size, `resize_volume()` MUST return SKIPPED.
 
 ### Property 12: create_pool Argv
 
-*For any* `MacosPoolSpec(disks=[D1, D2])`, `create_pool()` MUST
-dispatch `["diskutil", "apfs", "createContainer", D1, D2]`.
+*For any* `MacosPoolSpec(disks=[D])`, `create_pool()` MUST
+dispatch `["diskutil", "apfs", "createContainer", D]`; any other
+number of disks MUST return FAILED without dispatching (MYT-638).
 
 **Validates: Requirements 6.1**
 
@@ -496,25 +498,25 @@ container `C`, `create_pool()` MUST return SKIPPED with
 
 **Validates: Requirements 7.1**
 
-### Property 15: add_to_pool Argv
+### Property 15: add_to_pool Not Supported
 
-*For any* `(pool_name=P, disk_id=D)`, `add_to_pool()` MUST dispatch
-`["diskutil", "apfs", "resizeContainer", P, "0", D]` (note the magic
-`0`).
+*For any* `(pool_name=P, disk_id=D)`, `add_to_pool()` MUST return
+FAILED ("not supported on APFS") and dispatch nothing (MYT-638).
 
 **Validates: Requirements 8.1**
 
-### Property 16: remove_from_pool Argv
+### Property 16: remove_from_pool Not Supported
 
 *For any* `(pool_name=P, disk_id=D)`, `remove_from_pool()` MUST
-dispatch `["diskutil", "apfs", "resizeContainer", P, "0", "-none", D]`.
+return FAILED ("not supported on APFS") and dispatch nothing
+(MYT-638).
 
 **Validates: Requirements 9.1**
 
-### Property 17: remove_from_pool Advisory
+### Property 17: resize_container Advisory
 
-*For any* successful `remove_from_pool()` call, the result's `message`
-MUST contain the substring `"wiped"`.
+*For any* successful `resize_container()` call, the result's `message`
+MUST contain the substring `"every volume"`.
 
 **Validates: Requirements 9.3**
 
@@ -649,8 +651,8 @@ for vol in storage.list_volumes():
   response on that exact stdin so the manager's plist→JSON pipeline
   works without invoking real binaries.
 * Argv-construction tests assert the exact argv shape for every write
-  verb, including the magic `0` and `-none` tokens for the
-  `resizeContainer` add / remove dispatches.
+  verb; `add_to_pool` / `remove_from_pool` tests assert FAILED with no
+  dispatch.
 * Idempotency tests cover every verb's SKIPPED path: APFS volume
   present / absent, container present / absent, disk-as-Physical-Store
   present / absent, size match within 1 MiB.
@@ -674,13 +676,14 @@ for vol in storage.list_volumes():
 |---|---|
 | `list_disks` | `diskutil list -plist physical` + `plutil -convert json` |
 | `list_volumes` | `diskutil apfs list -plist` + `diskutil list -plist` |
-| `create_volume` | `diskutil apfs addVolume <container> <fs> <name> -size <bytes>B` |
+| `create_volume` | `diskutil apfs addVolume <container> <fs> <name> [-quota <bytes>B]` |
 | `delete_volume` | `diskutil apfs deleteVolume <volume_id>` |
-| `resize_volume` | `diskutil apfs resizeContainer <container> <bytes>B` (APFS) / `diskutil resizeVolume <volume> <bytes>B` (HFS+) |
-| `create_pool` | `diskutil apfs createContainer <disks...>` |
+| `resize_volume` | `FAILED` (APFS, MYT-192) / `diskutil resizeVolume <volume> <bytes>B` (HFS+) |
+| `resize_container` | `diskutil apfs resizeContainer <container> <bytes>B` |
+| `create_pool` | `diskutil apfs createContainer <disk>` |
 | `delete_pool` | `diskutil apfs deleteContainer <pool>` |
-| `add_to_pool` | `diskutil apfs resizeContainer <pool> 0 <disk>` |
-| `remove_from_pool` | `diskutil apfs resizeContainer <pool> 0 -none <disk>` |
+| `add_to_pool` | `FAILED` "not supported on APFS" (MYT-638) |
+| `remove_from_pool` | `FAILED` "not supported on APFS" (MYT-638) |
 | `get_volume_info` | `list_volumes` lookup by id |
 | `get_disk_info` | `list_disks` lookup by id |
 
@@ -712,6 +715,3 @@ cross-OS data shape but is left as `None` until a `smartctl` /
   `MountedStatus` field for unmounted-but-present volumes.
 * Add a `partition_style` follow-up that exposes both the partition
   scheme and APFS encryption status.
-* Extend `add_to_pool` and `remove_from_pool` with an optional
-  `force` parameter that adds `-force` to the underlying
-  `resizeContainer` call.

@@ -338,6 +338,34 @@ class MacosBootloaderManager(BaseFeatureManager):
     status_class = MacosBootloaderActionStatus
     feature_name = "bootloader-management"
 
+    def __init__(
+        self,
+        runner,
+        config: Optional[MacosBootloaderManagerConfig] = None,
+    ) -> None:
+        """
+            :param runner: The command runner used by every dispatch.
+            :param config: Manager configuration.  Defaults to a fresh
+                           :class:`MacosBootloaderManagerConfig`.
+                           A plain :class:`FeatureConfig` is accepted
+                           as well: its ``dry_run`` and ``elevated``
+                           flags are carried over to a typed config
+                           holding the feature defaults.
+        """
+        if config is None:
+            config = MacosBootloaderManagerConfig()
+        elif (
+            isinstance(config, FeatureConfig)
+            and not isinstance(config, MacosBootloaderManagerConfig)
+        ):
+            config = MacosBootloaderManagerConfig(
+                dry_run=config.dry_run,
+                elevated=config.elevated,
+            )
+
+        super().__init__(runner=runner, config=config)
+        return
+
     # ------------------------------------------------------------------
     # Read verbs
     # ------------------------------------------------------------------
