@@ -79,7 +79,7 @@ details on local/SSH execution, reliability tracking, and aspect configuration.
 | Method | Signature | Description |
 |---|---|---|
 | `get_log` | `(source, lines=None, since=None, until=None, severity=None, pattern=None) → MacosLogEntries` | Retrieve recent entries |
-| `tail_log` | `(source, follow=True) → Iterator[MacosLogEntry]` | Stream entries |
+| `tail_log` | `(source, follow=True, *, on_entry=None) → Iterator[MacosLogEntry]` | Stream entries; bounded by `tail_timeout`.  When the runner declares `streaming_output` it is called with `stream_output=True` and `on_entry` gets each entry live; otherwise `on_entry` gets them after the bounded run.  The generator yields every entry after the run either way. |
 | `list_logs` | `() → list[MacosLogInfo]` | Enumerate subsystems + `/var/log/*` |
 | `rotate_log` | `(source) → MacosLogActionResult` | Force rotation |
 | `truncate_log` | `(source) → MacosLogActionResult` | Zero out a plain-file log (subsystems unsupported) |

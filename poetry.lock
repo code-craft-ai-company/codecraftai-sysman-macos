@@ -457,14 +457,14 @@ files = [
 
 [[package]]
 name = "codecraftai-foundations"
-version = "1.3.0"
+version = "1.4.0"
 description = "Code Craft AI - Foundations Package"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["main", "dev"]
 files = [
-    {file = "codecraftai_foundations-1.3.0-py3-none-any.whl", hash = "sha256:62cfa130db696b116887fd40b9e34b64747e0af7c1d7b7e43255048d3d6f1a66"},
-    {file = "codecraftai_foundations-1.3.0.tar.gz", hash = "sha256:34483711ae1c6c50814e06f33f8a4c75004714469ad6cacacb0d84637edda70d"},
+    {file = "codecraftai_foundations-1.4.0-py3-none-any.whl", hash = "sha256:ea9fd6ce6d8d892de445f96e6a2f2455e7aafb054d204bb4fbb16251ad43352c"},
+    {file = "codecraftai_foundations-1.4.0.tar.gz", hash = "sha256:362d71ea3bd60c1ee2443e3d1ab7a853fec19ed0d554deebfe3262ea95f2be84"},
 ]
 
 [[package]]
@@ -1049,4 +1049,4 @@ zstd = ["backports-zstd (>=1.0.0) ; python_version < \"3.14\""]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10,<4.0"
-content-hash = "58d34ce8a6f8810e34255f398da1ba215a01b2dd9b1630b7d687c14abb984ffc"
+content-hash = "cd25fbed06c213fb7ae1a410b24bbd7b8e71d33d5aba27eb57bc026c9e9ec059"
