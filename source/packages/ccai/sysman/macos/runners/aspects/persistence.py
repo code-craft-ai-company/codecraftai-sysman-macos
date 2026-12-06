@@ -13,6 +13,8 @@ import uuid
 from dataclasses import dataclass
 from typing import Any, Optional
 
+from ccai.interfaces.icommandrunner import redact_argv
+
 from ccai.sysman.macos.runners.models import (
     MacosExecutionContext,
     MacosRunResult,
@@ -45,8 +47,11 @@ _SECRET_VALUE_FLAGS = frozenset([
 
 def _redact_recorded_command(*, command: list) -> list:
     """
-        Return a copy of ``command`` with the value that follows any
-        secret-bearing flag replaced by ``"<redacted>"``.
+        Return a copy of ``command`` with every
+        :class:`ccai.interfaces.icommandrunner.SecretArg` element and
+        the value that follows any secret-bearing flag replaced by
+        ``"<redacted>"``.  A ``SecretArg`` is a ``str``, so without the
+        first step ``json.dumps`` would write its value.
 
         :param command: The argv that was executed.
 
@@ -54,7 +59,7 @@ def _redact_recorded_command(*, command: list) -> list:
     """
     rtnval: list = []
     redact_next = False
-    for token in command:
+    for token in redact_argv(command, placeholder=_REDACTED):
         if redact_next:
             rtnval.append(_REDACTED)
             redact_next = False

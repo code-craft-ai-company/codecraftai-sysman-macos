@@ -206,6 +206,34 @@ through `run_script`, which explicitly writes the script and invokes `/bin/bash`
 ships bash 3.2 at `/bin/bash`; scripts that need a newer bash must set `shell_path` to
 `/opt/homebrew/bin/bash` (Apple Silicon) or `/usr/local/bin/bash` (Intel).
 
+### Runner Capabilities (foundations 1.4.0)
+
+Runners declare optional features through a `capabilities` property read with
+`ccai.interfaces.icommandrunner.runner_capabilities()`.
+
+| Runner | `private_stdin` | `binary_stdin` | `streaming_output` | `secret_args` |
+|---|---|---|---|---|
+| `MacosLocalCommandRunner` | yes | yes | yes | yes |
+| `MacosSshCommandRunner` (skeleton, dispatch raises `NotImplementedError`) | no | no | no | no |
+
+`MacosLocalCommandRunner` details:
+
+- `stdin` (text or `bytes`) is written to the child's stdin pipe only.  It is never put
+  in argv, the execution context, the result, a persistence record or an error.
+- `capture_bytes=True` fills `MacosRunResult.stdout_bytes` with the raw stdout; `stdout`
+  is still the text decoded with the locale encoding and universal newlines.  On the
+  binary and streaming paths, bytes that do not decode become U+FFFD instead of raising.
+- `stream_output=True` runs the child with `Popen` and one reader thread per pipe;
+  `on_output` / `on_error` receive each chunk as it arrives (not again at the end) and
+  the result holds the complete output.  At the timeout the child is killed and the
+  readers are joined (bounded by a 5 s grace for a grandchild holding the pipe).  A
+  callback exception is re-raised by `run()` after the child ends.
+- `SecretArg` elements reach the child unchanged.  `MacosRunResult.command` keeps them
+  (their repr is masked); the persistence aspect writes them as `<redacted>`, the same
+  placeholder as its flag-based redaction table, and the exit-127 message masks them.
+- A plain call (`str` or no stdin, no new keyword) still takes the original
+  `subprocess.run(text=True)` path unchanged.
+
 ### SSH Execution
 
 | Situation | Behaviour of `MacosSSHCommandRunner` |

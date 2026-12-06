@@ -67,6 +67,13 @@ class MacosRunResult:
         :param retry_count: Number of retry attempts made.
         :param transport: Identifier of the transport: ``"local"`` or
                           ``"ssh"``.
+        :param stdout_bytes: The raw standard output, set only when the
+                             runner declares ``binary_stdin`` and was
+                             called with ``capture_bytes=True``;
+                             otherwise ``None``.  ``command`` keeps any
+                             :class:`ccai.interfaces.icommandrunner.SecretArg`
+                             elements as given (their repr is masked);
+                             sinks that serialise the argv redact it.
     """
 
     exit_code: Optional[int]
@@ -78,6 +85,7 @@ class MacosRunResult:
     duration_ms: Optional[float] = None
     retry_count: int = 0
     transport: str = "local"
+    stdout_bytes: Optional[bytes] = None
 
     @property
     def success(self) -> bool:

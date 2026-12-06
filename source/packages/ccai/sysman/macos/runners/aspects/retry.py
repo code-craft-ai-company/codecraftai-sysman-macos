@@ -14,7 +14,7 @@ import re
 import time
 
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import Any, Callable, Optional, Union
 
 from ccai.sysman.macos.runners.models import (
     MacosExecutionContext,
@@ -192,6 +192,11 @@ class MacosRetryAspect:
         cwd: Optional[str] = None,
         env: Optional[dict[str, str]] = None,
         timeout: Optional[float] = None,
+        stdin: Optional[Union[str, bytes]] = None,
+        on_output: Optional[Callable[[str], None]] = None,
+        on_error: Optional[Callable[[str], None]] = None,
+        capture_bytes: bool = False,
+        stream_output: bool = False,
     ) -> MacosRunResult:
         """
             Execute a command through ``runner``, retrying according
@@ -204,19 +209,41 @@ class MacosRetryAspect:
             :param cwd: Working directory.
             :param env: Environment overrides.
             :param timeout: Per-attempt timeout.
+            :param stdin: Stdin payload, sent unchanged on every attempt (a retry
+                          without it would run a different command).
+            :param on_output: Stdout callback, passed on every attempt.
+            :param on_error: Stderr callback, passed on every attempt.
+            :param capture_bytes: Passed on every attempt when True; use only with a
+                                  runner that declares ``binary_stdin``.
+            :param stream_output: Passed on every attempt when True; use only with a
+                                  runner that declares ``streaming_output``.
+
+            Optional keywords are forwarded only when given, so a runner sees the
+            same call it saw before they existed.
 
             :returns: The :class:`MacosRunResult` from the final
                       attempt.
         """
+        run_kwargs: dict[str, Any] = {
+            "elevated": elevated,
+            "cwd": cwd,
+            "env": env,
+            "timeout": timeout,
+        }
+        if stdin is not None:
+            run_kwargs["stdin"] = stdin
+        if on_output is not None:
+            run_kwargs["on_output"] = on_output
+        if on_error is not None:
+            run_kwargs["on_error"] = on_error
+        if capture_bytes is True:
+            run_kwargs["capture_bytes"] = True
+        if stream_output is True:
+            run_kwargs["stream_output"] = True
+
         current_attempt = 0
         while True:
-            attempt_result = runner.run(  # type: ignore[attr-defined]
-                args,
-                elevated=elevated,
-                cwd=cwd,
-                env=env,
-                timeout=timeout,
-            )
+            attempt_result = runner.run(args, **run_kwargs)  # type: ignore[attr-defined]
             attempt_result.retry_count = current_attempt
 
             decision = self.should_retry(result=attempt_result, attempt=current_attempt)

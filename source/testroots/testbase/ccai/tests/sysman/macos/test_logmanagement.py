@@ -14,7 +14,7 @@ from typing import Callable, Optional
 
 from ccai import testbase
 
-from ccai.interfaces.icommandrunner import RunResult
+from ccai.interfaces.icommandrunner import RunnerCapabilities, RunResult
 
 from ccai.sysman.macos.logmanagement import (
     MacosLogActionStatus,
@@ -757,4 +757,155 @@ def test_tail_log_without_follow_uses_log_show():
         ],
     )
     testbase.assert_equal(runner.calls[0]["elevated"], False)
+    return
+
+
+# ----------------------------------------------------------------------
+# MYT-118 / W11 F2: a runner that declares streaming_output makes the
+# following tail live
+# ----------------------------------------------------------------------
+
+
+@dataclass
+class _StreamingRunner:
+    """
+        ``ICommandRunner`` stand-in that declares ``streaming_output``
+        and, when called with ``stream_output=True``, hands
+        ``on_output`` the configured chunks one at a time, recording
+        how many entries the caller had seen after each chunk.
+    """
+
+    chunks: list = field(default_factory=list)
+    seen_entries: list = field(default_factory=list)
+    seen_after_chunk: list = field(default_factory=list)
+    calls: list = field(default_factory=list)
+    streaming: bool = True
+
+    @property
+    def capabilities(self) -> RunnerCapabilities:
+        rtnval = RunnerCapabilities(streaming_output=self.streaming)
+        return rtnval
+
+    def run(
+        self,
+        args: list,
+        *,
+        elevated: bool = False,
+        cwd: Optional[str] = None,
+        env: Optional[dict] = None,
+        stdin: Optional[str] = None,
+        timeout: Optional[float] = None,
+        on_output: Optional[Callable[[str], None]] = None,
+        on_error: Optional[Callable[[str], None]] = None,
+        capture_output: bool = True,
+        stream_output: bool = False,
+    ) -> RunResult:
+        call_record = {
+            "args": list(args),
+            "elevated": elevated,
+            "timeout": timeout,
+            "stream_output": stream_output,
+            "has_on_output": on_output is not None,
+        }
+        self.calls.append(call_record)
+
+        if stream_output is True and on_output is not None:
+            for chunk in self.chunks:
+                on_output(chunk)
+                self.seen_after_chunk.append(len(self.seen_entries))
+
+        rtnval = RunResult(
+            exit_code=-1, stdout="".join(self.chunks), stderr="",
+            timed_out=True,
+        )
+        return rtnval
+
+
+def test_tail_log_follow_streams_entries_live_when_runner_declares_it():
+    """
+        MYT-118: with a runner that declares ``streaming_output`` the
+        following tail passes ``stream_output=True`` and the bounded
+        timeout, ``on_entry`` gets each entry as soon as its line is
+        complete (a chunk may split a line), and the generator still
+        yields every entry.
+    """
+    line_a = json.dumps({"timestamp": "t1", "subsystem": "s", "eventMessage": "alpha"})
+    line_b = json.dumps({"timestamp": "t2", "subsystem": "s", "eventMessage": "beta"})
+    line_c = json.dumps({"timestamp": "t3", "subsystem": "s", "eventMessage": "gamma"})
+    runner = _StreamingRunner(chunks=[
+        line_a + "\n" + line_b[:10],
+        line_b[10:] + "\n",
+        line_c,
+    ])
+    manager = MacosLogManager(
+        runner=runner, config=MacosLogManagerConfig(tail_timeout=4.0),
+    )
+    yielded = list(manager.tail_log(
+        name="s", follow=True, on_entry=runner.seen_entries.append,
+    ))
+
+    testbase.assert_equal(len(runner.calls), 1)
+    testbase.assert_equal(runner.calls[0]["args"][:2], ["log", "stream"])
+    testbase.assert_equal(runner.calls[0]["stream_output"], True)
+    testbase.assert_equal(runner.calls[0]["timeout"], 4.0)
+    testbase.assert_equal(runner.calls[0]["elevated"], False)
+
+    # Live: alpha after the first chunk, beta after the second; gamma
+    # has no newline, so it arrives when the run ends.
+    testbase.assert_equal(runner.seen_after_chunk, [1, 2, 2])
+    live_messages = [e.message for e in runner.seen_entries]
+    testbase.assert_equal(live_messages, ["alpha", "beta", "gamma"])
+    testbase.assert_equal(
+        [e.message for e in yielded], ["alpha", "beta", "gamma"],
+    )
+    return
+
+
+def test_tail_log_follow_stays_batch_when_runner_does_not_stream():
+    """
+        MYT-118: a runner whose capabilities say ``streaming_output``
+        is False gets the plain bounded call; ``on_entry`` still sees
+        every entry, once, after the run.
+    """
+    payload = _ndjson_lines([
+        {"timestamp": "t1", "subsystem": "s", "eventMessage": "alpha"},
+        {"timestamp": "t2", "subsystem": "s", "eventMessage": "beta"},
+    ])
+    runner = _StreamingRunner(chunks=[payload], streaming=False)
+    manager = MacosLogManager(
+        runner=runner, config=MacosLogManagerConfig(),
+    )
+    seen: list = []
+    yielded = list(manager.tail_log(name="s", follow=True, on_entry=seen.append))
+
+    testbase.assert_equal(runner.calls[0]["stream_output"], False)
+    testbase.assert_equal(runner.calls[0]["has_on_output"], False)
+    testbase.assert_equal(runner.calls[0]["timeout"], 30.0)
+    testbase.assert_equal(runner.seen_after_chunk, [])
+    testbase.assert_equal([e.message for e in seen], ["alpha", "beta"])
+    testbase.assert_equal([e.message for e in yielded], ["alpha", "beta"])
+    return
+
+
+def test_tail_log_on_entry_with_a_runner_that_declares_nothing():
+    """
+        MYT-118: a runner without ``capabilities`` (the existing test
+        runners do not accept ``stream_output``) keeps the batch path;
+        ``on_entry`` is called for each entry, also for
+        ``follow=False``.
+    """
+    payload = _ndjson_lines([
+        {"timestamp": "t1", "subsystem": "s", "eventMessage": "alpha"},
+    ])
+    for follow in (True, False):
+        runner = _TimeoutRecordingRunner(stdout=payload)
+        manager = MacosLogManager(
+            runner=runner, config=MacosLogManagerConfig(),
+        )
+        seen: list = []
+        yielded = list(manager.tail_log(
+            name="s", follow=follow, on_entry=seen.append,
+        ))
+        testbase.assert_equal([e.message for e in seen], ["alpha"])
+        testbase.assert_equal(len(yielded), 1)
     return

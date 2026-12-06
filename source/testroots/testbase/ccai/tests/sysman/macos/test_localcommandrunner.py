@@ -8,13 +8,27 @@
     instead.
 """
 
+import logging
 import os
 import subprocess
+import sys
+import tempfile
+import threading
 
 from unittest import mock
 
 from ccai import testbase
 
+from ccai.interfaces.icommandrunner import (
+    RunnerCapabilities,
+    SecretArg,
+    runner_capabilities,
+)
+
+from ccai.sysman.macos.runners.aspects import (
+    MacosPersistenceAspect,
+    MacosPersistenceAspectConfig,
+)
 from ccai.sysman.macos.runners.aspects.base import IMacosExecutionAspect
 from ccai.sysman.macos.runners.local import (
     MacosLocalCommandRunner,
@@ -330,4 +344,414 @@ def test_aspect_invocation_order():
     ]
     testbase.assert_equal(events, expected)
     testbase.assert_true(isinstance(aspect_a, IMacosExecutionAspect))
+    return
+
+
+# ----------------------------------------------------------------------
+# W11 F2: foundations 1.4.0 runner capabilities.  These tests run a
+# real child through ``sys.executable`` so they behave the same on
+# Linux, macOS and Windows.
+# ----------------------------------------------------------------------
+
+
+class _CapturedLogRecords(logging.Handler):
+    """
+        Logging handler that keeps every formatted record so a test can
+        check that a secret never reached a log line.
+    """
+
+    def __init__(self) -> None:
+        super().__init__(level=logging.DEBUG)
+        self.messages: list[str] = []
+        return
+
+    def emit(self, record: logging.LogRecord) -> None:
+        self.messages.append(record.getMessage())
+        return
+
+
+class _RecordSink:
+    """
+        In-memory JSON-line sink for :class:`MacosPersistenceAspect`.
+    """
+
+    def __init__(self) -> None:
+        self.lines: list[str] = []
+        return
+
+    def write(self, line: str) -> None:
+        self.lines.append(line)
+        return
+
+
+def _python_child(code: str) -> list:
+    """
+        Argv that runs ``code`` in a fresh interpreter without writing
+        bytecode.
+    """
+    rtnval = [sys.executable, "-B", "-c", code]
+    return rtnval
+
+
+def _recording_runner() -> tuple:
+    """
+        A runner with a persistence aspect that records the output, a
+        root-logger capture and the sink.
+
+        :returns: ``(runner, sink, log_capture)``.
+    """
+    runner = MacosLocalCommandRunner(MacosLocalRunnerConfig())
+    sink = _RecordSink()
+    runner.add_aspect(MacosPersistenceAspect(
+        MacosPersistenceAspectConfig(sink=sink, log_environment=True),
+    ))
+    log_capture = _CapturedLogRecords()
+    rtnval = (runner, sink, log_capture)
+    return rtnval
+
+
+def test_local_runner_declares_every_capability():
+    """
+        W11 F2: the local runner declares all four foundations 1.4.0
+        capabilities.
+    """
+    runner = MacosLocalCommandRunner(MacosLocalRunnerConfig())
+    declared = runner_capabilities(runner)
+    testbase.assert_equal(declared, RunnerCapabilities(
+        private_stdin=True,
+        binary_stdin=True,
+        streaming_output=True,
+        secret_args=True,
+    ))
+    return
+
+
+def test_binary_stdin_round_trips_every_byte_value():
+    """
+        binary_stdin: ``bytes`` stdin reaches the child unchanged and
+        ``capture_bytes=True`` returns the raw stdout.
+    """
+    payload = bytes(range(256)) + b"\r\n\x00tail"
+    runner = MacosLocalCommandRunner(MacosLocalRunnerConfig())
+    result = runner.run(
+        _python_child(
+            "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"
+        ),
+        stdin=payload,
+        capture_bytes=True,
+    )
+    testbase.assert_equal(result.exit_code, 0)
+    testbase.assert_equal(result.stdout_bytes, payload)
+    testbase.assert_true(isinstance(result.stdout, str))
+    testbase.assert_true(result.stdout.endswith("\n\x00tail"))
+    return
+
+
+def test_bytes_stdin_without_capture_bytes_leaves_stdout_bytes_unset():
+    """
+        binary_stdin: ``bytes`` stdin alone decodes stdout as text and
+        leaves ``stdout_bytes`` as ``None``.
+    """
+    runner = MacosLocalCommandRunner(MacosLocalRunnerConfig())
+    result = runner.run(
+        _python_child(
+            "import sys; sys.stdout.write(str(len(sys.stdin.buffer.read())))"
+        ),
+        stdin=b"\x00\x01\x02\xff",
+    )
+    testbase.assert_equal(result.exit_code, 0)
+    testbase.assert_equal(result.stdout, "4")
+    testbase.assert_equal(result.stdout_bytes, None)
+    return
+
+
+def test_capture_bytes_with_text_stdin():
+    """
+        binary_stdin: ``capture_bytes=True`` also works with ``str``
+        stdin, which is encoded the way the text path encodes it.
+    """
+    runner = MacosLocalCommandRunner(MacosLocalRunnerConfig())
+    result = runner.run(
+        _python_child(
+            "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"
+        ),
+        stdin="plain-text",
+        capture_bytes=True,
+    )
+    testbase.assert_equal(result.stdout_bytes, b"plain-text")
+    testbase.assert_equal(result.stdout, "plain-text")
+    return
+
+
+def test_plain_text_call_keeps_the_text_subprocess_path():
+    """
+        A ``str`` stdin without the new keywords still calls
+        :func:`subprocess.run` in text mode with the text as input, and
+        ``stdout_bytes`` stays ``None``.
+    """
+    runner = MacosLocalCommandRunner(MacosLocalRunnerConfig())
+    completed = subprocess.CompletedProcess(
+        args=["cat"], returncode=0, stdout="out", stderr="",
+    )
+    with mock.patch("subprocess.run", return_value=completed) as run_mock:
+        result = runner.run(["cat"], stdin="text-in")
+    testbase.assert_equal(run_mock.call_args.kwargs["text"], True)
+    testbase.assert_equal(run_mock.call_args.kwargs["input"], "text-in")
+    testbase.assert_equal(result.stdout, "out")
+    testbase.assert_equal(result.stdout_bytes, None)
+    return
+
+
+def test_dry_run_with_capture_bytes_returns_empty_bytes():
+    """
+        A dry run asked for bytes returns ``b""`` rather than ``None``.
+    """
+    runner = MacosLocalCommandRunner(MacosLocalRunnerConfig(dry_run=True))
+    result = runner.run(["anything"], capture_bytes=True)
+    testbase.assert_true(result.dry_run)
+    testbase.assert_equal(result.stdout_bytes, b"")
+    return
+
+
+def test_stream_output_delivers_chunks_before_completion():
+    """
+        streaming_output: the child prints ``ready`` and then waits for
+        a file that only the ``on_output`` callback creates.  Without
+        live delivery the child would wait until the timeout.
+    """
+    with tempfile.TemporaryDirectory() as work_dir:
+        go_file = os.path.join(work_dir, "go")
+        code = (
+            "import os, sys, time\n"
+            "print('ready', flush=True)\n"
+            "deadline = time.monotonic() + 20\n"
+            "while not os.path.exists(sys.argv[1]):\n"
+            "    if time.monotonic() > deadline:\n"
+            "        sys.exit(3)\n"
+            "    time.sleep(0.02)\n"
+            "print('done', flush=True)\n"
+            "sys.stderr.write('warned\\n')\n"
+        )
+        chunks: list = []
+        err_chunks: list = []
+
+        def _on_output(chunk: str) -> None:
+            chunks.append(chunk)
+            if "ready" in chunk:
+                with open(go_file, "w") as go_handle:
+                    go_handle.write("go")
+            return
+
+        runner = MacosLocalCommandRunner(MacosLocalRunnerConfig())
+        result = runner.run(
+            _python_child(code) + [go_file],
+            timeout=30.0,
+            on_output=_on_output,
+            on_error=err_chunks.append,
+            stream_output=True,
+        )
+
+    testbase.assert_false(result.timed_out)
+    testbase.assert_equal(result.exit_code, 0)
+    testbase.assert_equal(result.stdout, "ready\ndone\n")
+    testbase.assert_equal(result.stderr, "warned\n")
+    testbase.assert_equal("".join(chunks), "ready\ndone\n")
+    testbase.assert_true(chunks[0].startswith("ready"))
+    testbase.assert_equal("".join(err_chunks), "warned\n")
+    return
+
+
+def test_stream_output_timeout_stops_the_child_and_joins_readers():
+    """
+        streaming_output: a command that never ends is killed at the
+        timeout, the chunks seen so far were delivered, the result
+        holds the captured output and no reader thread is left.
+    """
+    code = (
+        "import time\n"
+        "while True:\n"
+        "    print('tick', flush=True)\n"
+        "    time.sleep(0.05)\n"
+    )
+    chunks: list = []
+    runner = MacosLocalCommandRunner(MacosLocalRunnerConfig())
+    result = runner.run(
+        _python_child(code),
+        timeout=1.5,
+        on_output=chunks.append,
+        stream_output=True,
+    )
+
+    testbase.assert_true(result.timed_out)
+    testbase.assert_equal(result.exit_code, -1)
+    testbase.assert_greater(len(chunks), 0)
+    testbase.assert_true("tick" in result.stdout)
+    testbase.assert_equal("".join(chunks), result.stdout)
+    leftover = [
+        t.name for t in threading.enumerate()
+        if t.name.startswith("macos-local-")
+    ]
+    testbase.assert_equal(leftover, [])
+    return
+
+
+def test_stream_output_with_bytes_stdin_and_capture_bytes():
+    """
+        streaming_output combined with binary_stdin: stdin is written
+        on its own thread and the raw stdout is still returned.
+    """
+    payload = bytes(range(256)) * 512
+    runner = MacosLocalCommandRunner(MacosLocalRunnerConfig())
+    result = runner.run(
+        _python_child(
+            "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read())"
+        ),
+        stdin=payload,
+        capture_bytes=True,
+        stream_output=True,
+        timeout=30.0,
+    )
+    testbase.assert_equal(result.exit_code, 0)
+    testbase.assert_equal(result.stdout_bytes, payload)
+    return
+
+
+def test_stream_output_reraises_a_callback_exception():
+    """
+        streaming_output: an exception raised by ``on_output`` is not
+        swallowed by the reader thread; ``run`` raises it.
+    """
+
+    def _failing_callback(chunk: str) -> None:
+        raise ValueError("callback failed")
+
+    runner = MacosLocalCommandRunner(MacosLocalRunnerConfig())
+    with testbase.raises(ValueError, match="callback failed"):
+        runner.run(
+            _python_child("print('x')"),
+            on_output=_failing_callback,
+            stream_output=True,
+            timeout=30.0,
+        )
+    return
+
+
+def test_stream_output_missing_executable_returns_127():
+    """
+        streaming_output: a missing executable gives the same exit-127
+        result as the text path.
+    """
+    runner = MacosLocalCommandRunner(MacosLocalRunnerConfig())
+    result = runner.run(["/no/such/binary/zzz"], stream_output=True)
+    testbase.assert_equal(result.exit_code, 127)
+    return
+
+
+def test_without_stream_output_callbacks_get_one_call():
+    """
+        Without ``stream_output`` the callbacks are called once, after
+        completion, with the whole output (the original behaviour).
+    """
+    code = (
+        "import time\n"
+        "print('a', flush=True)\n"
+        "time.sleep(0.2)\n"
+        "print('b', flush=True)\n"
+    )
+    chunks: list = []
+    runner = MacosLocalCommandRunner(MacosLocalRunnerConfig())
+    result = runner.run(_python_child(code), on_output=chunks.append)
+    testbase.assert_equal(chunks, [result.stdout])
+    testbase.assert_equal(result.stdout, "a\nb\n")
+    return
+
+
+def test_private_stdin_is_absent_from_records_logs_and_result():
+    """
+        private_stdin: stdin reaches the child, and on every path its
+        content is absent from the argv, the result, the persistence
+        record and the log records.
+    """
+    secret = "stdin-secret-7f3a"
+    code = (
+        "import sys\n"
+        "data = sys.stdin.buffer.read()\n"
+        "sys.stdout.write('ok' if data.startswith(b'stdin-secret') else 'bad')\n"
+    )
+    root_logger = logging.getLogger()
+    for variant in ("text", "bytes", "stream"):
+        runner, sink, log_capture = _recording_runner()
+        root_logger.addHandler(log_capture)
+        try:
+            if variant == "text":
+                result = runner.run(_python_child(code), stdin=secret)
+            elif variant == "bytes":
+                result = runner.run(
+                    _python_child(code),
+                    stdin=secret.encode(),
+                    capture_bytes=True,
+                )
+            else:
+                result = runner.run(
+                    _python_child(code),
+                    stdin=secret,
+                    stream_output=True,
+                    timeout=30.0,
+                )
+        finally:
+            root_logger.removeHandler(log_capture)
+
+        testbase.assert_equal(result.stdout, "ok")
+        testbase.assert_true(secret not in " ".join(result.command))
+        testbase.assert_true(secret not in repr(result))
+        testbase.assert_equal(len(sink.lines), 1)
+        testbase.assert_true(secret not in sink.lines[0])
+        for message in log_capture.messages:
+            testbase.assert_true(secret not in message)
+    return
+
+
+def test_secret_arg_reaches_the_child_but_not_the_record():
+    """
+        secret_args: the child receives the real value of a
+        :class:`SecretArg`; the persistence record, the result repr and
+        the log records do not show it.
+    """
+    secret = "argv-secret-91c2"
+    # The child echoes the value reversed, so neither the -c code nor
+    # the recorded stdout contains the secret itself.
+    code = "import sys; sys.stdout.write(sys.argv[1][::-1])"
+    root_logger = logging.getLogger()
+    for stream in (False, True):
+        runner, sink, log_capture = _recording_runner()
+        root_logger.addHandler(log_capture)
+        try:
+            result = runner.run(
+                _python_child(code) + [SecretArg(secret)],
+                stream_output=stream,
+                timeout=30.0,
+            )
+        finally:
+            root_logger.removeHandler(log_capture)
+
+        testbase.assert_equal(result.stdout, secret[::-1])
+        testbase.assert_true(isinstance(result.command[-1], SecretArg))
+        testbase.assert_true(secret not in repr(result))
+        testbase.assert_equal(len(sink.lines), 1)
+        testbase.assert_true(secret not in sink.lines[0])
+        testbase.assert_true("<redacted>" in sink.lines[0])
+        for message in log_capture.messages:
+            testbase.assert_true(secret not in message)
+    return
+
+
+def test_secret_arg_missing_executable_message_is_masked():
+    """
+        secret_args: the exit-127 message never shows a secret element.
+    """
+    secret = "/no/such/secret-path-55aa"
+    runner = MacosLocalCommandRunner(MacosLocalRunnerConfig())
+    result = runner.run([SecretArg(secret)])
+    testbase.assert_equal(result.exit_code, 127)
+    testbase.assert_true(secret not in result.stderr)
     return

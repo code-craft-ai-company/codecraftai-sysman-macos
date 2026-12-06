@@ -28,7 +28,10 @@
           ``follow=True`` it consumes the stdout of ``log stream
           --predicate 'subsystem == "<name>"' --style ndjson``; the
           stream never ends by itself, so the runner call is bounded
-          by :attr:`MacosLogManagerConfig.tail_timeout`.  With
+          by :attr:`MacosLogManagerConfig.tail_timeout`.  A runner
+          that declares ``streaming_output`` is called with
+          ``stream_output=True`` so the ``on_entry`` callback sees
+          entries live; other runners give a bounded batch.  With
           ``follow=False`` it runs ``log show ... --last <window>``
           and yields the backlog once.
         * ``rotate_log`` invokes
@@ -64,7 +67,9 @@ import json
 import os
 
 from dataclasses import dataclass, field
-from typing import Iterator, Optional
+from typing import Callable, Iterator, Optional
+
+from ccai.interfaces.icommandrunner import runner_capabilities
 
 from ccai.sysman.common.featurebase import (
     ActionStatus,
@@ -85,10 +90,10 @@ _DEFAULT_NEWSYSLOG_D = "/etc/newsyslog.d"
 # "recent entries" semantics without reading the full unified store.
 _DEFAULT_LOG_WINDOW = "1h"
 
-# ``log stream`` never exits on its own.  The runner contract is
-# blocking (output is handed back when the command ends), so a
-# following tail is bounded by this many seconds unless the caller
-# configures another limit.
+# ``log stream`` never exits on its own.  The runner call blocks until
+# the command ends (even a streaming runner only adds live callbacks),
+# so a following tail is bounded by this many seconds unless the
+# caller configures another limit.
 _DEFAULT_TAIL_TIMEOUT = 30.0
 
 # Source kinds reported on :class:`MacosLogInfo`.
@@ -375,18 +380,22 @@ class MacosLogManager(BaseFeatureManager):
         self,
         name: str,
         follow: bool = True,
+        *,
+        on_entry: Optional[Callable[[MacosLogEntry], None]] = None,
     ) -> Iterator[MacosLogEntry]:
         """
             Yield unified-log entries for a subsystem.
 
             With ``follow=True`` the verb runs ``log stream
             --predicate 'subsystem == "<name>"' --style ndjson``.
-            ``log stream`` never exits on its own and the runner
-            contract is blocking, so the call is bounded by
-            :attr:`MacosLogManagerConfig.tail_timeout`: the runner
-            stops the stream after that many seconds and one
+            ``log stream`` never exits on its own, so the call is
+            bounded by :attr:`MacosLogManagerConfig.tail_timeout`: the
+            runner stops the stream after that many seconds and one
             :class:`MacosLogEntry` is yielded per JSON line captured
-            until then.
+            until then.  When the runner declares ``streaming_output``
+            (see :func:`ccai.interfaces.icommandrunner.runner_capabilities`)
+            it is called with ``stream_output=True`` and ``on_entry``
+            receives each entry live, as ``log stream`` emits it.
 
             With ``follow=False`` the verb runs the non-streaming
             ``log show --predicate 'subsystem == "<name>"' --last
@@ -398,25 +407,45 @@ class MacosLogManager(BaseFeatureManager):
             :param follow: When True, follow new entries for at most
                            ``tail_timeout`` seconds.  When False,
                            yield the recent backlog and terminate.
+            :param on_entry: Optional callback that receives every
+                             parsed entry exactly once: live (possibly
+                             from a runner thread) when the runner
+                             streams a following tail, otherwise when
+                             the run has ended.  The generator still
+                             yields every entry after the run either
+                             way.
 
             :returns: A generator of :class:`MacosLogEntry`.  Never
                       elevates.
         """
         predicate = self._build_subsystem_predicate(name=name)
         cfg = self._typed_config()
+        streamed = False
 
         if follow:
             command: list[str] = [_LOG, "stream", "--predicate", predicate]
             command.append("--style")
             command.append("ndjson")
 
-            # A timed-out run still carries the output captured before
-            # the runner stopped the stream.
-            run_result = self._runner.run(
-                list(command),
-                elevated=False,
-                timeout=cfg.tail_timeout,
-            )
+            if runner_capabilities(self._runner).streaming_output is True:
+                streamed = True
+                line_feed = _LogLineFeed(on_entry=on_entry)
+                run_result = self._runner.run(
+                    list(command),
+                    elevated=False,
+                    timeout=cfg.tail_timeout,
+                    on_output=line_feed.feed,
+                    stream_output=True,
+                )
+                line_feed.finish()
+            else:
+                # A timed-out run still carries the output captured
+                # before the runner stopped the stream.
+                run_result = self._runner.run(
+                    list(command),
+                    elevated=False,
+                    timeout=cfg.tail_timeout,
+                )
         else:
             command = [_LOG, "show", "--predicate", predicate]
             command.append("--last")
@@ -436,6 +465,8 @@ class MacosLogManager(BaseFeatureManager):
                 continue
             entry = _parse_one_log_line(line=stripped)
             if entry is not None:
+                if on_entry is not None and not streamed:
+                    on_entry(entry)
                 yield entry
 
         return
@@ -987,6 +1018,74 @@ def _extract_log_path_from_newsyslog(*, body: str) -> Optional[str]:
 
     rtnval = None
     return rtnval
+
+
+class _LogLineFeed:
+    """
+        Turns the stdout chunks of a streaming ``log stream`` run into
+        :class:`MacosLogEntry` callbacks.  A chunk may end in the
+        middle of a line; the tail is kept until the rest arrives.
+        Lines are split and parsed exactly as :meth:`MacosLogManager.tail_log`
+        does for the captured stdout, so the callback sees the same
+        entries the generator yields.
+    """
+
+    def __init__(
+        self,
+        *,
+        on_entry: Optional[Callable[[MacosLogEntry], None]],
+    ) -> None:
+        """
+            :param on_entry: Receives each parsed entry; ``None``
+                             discards them.
+        """
+        self._on_entry = on_entry
+        self._pending = ""
+        return
+
+    def feed(self, chunk: str) -> None:
+        """
+            Accept one stdout chunk and deliver every complete line in
+            it.
+
+            :param chunk: The text the runner read.
+        """
+        self._pending = self._pending + chunk
+        line_end = self._pending.rfind("\n")
+        if line_end < 0:
+            return
+
+        complete = self._pending[:line_end + 1]
+        self._pending = self._pending[line_end + 1:]
+        self._deliver(text=complete)
+        return
+
+    def finish(self) -> None:
+        """
+            Deliver whatever is left after the run ended (a last line
+            without a newline).
+        """
+        remainder = self._pending
+        self._pending = ""
+        self._deliver(text=remainder)
+        return
+
+    def _deliver(self, *, text: str) -> None:
+        """
+            Parse every non-empty line of ``text`` and hand each entry
+            to the callback.
+        """
+        if self._on_entry is None:
+            return
+
+        for raw_line in text.splitlines():
+            stripped = raw_line.strip()
+            if len(stripped) == 0:
+                continue
+            entry = _parse_one_log_line(line=stripped)
+            if entry is not None:
+                self._on_entry(entry)
+        return
 
 
 def _parse_log_ndjson(*, text: str) -> tuple:
