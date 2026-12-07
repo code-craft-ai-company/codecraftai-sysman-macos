@@ -65,6 +65,8 @@
 
 import json
 import os
+import queue
+import threading
 
 from dataclasses import dataclass, field
 from typing import Callable, Iterator, Optional
@@ -394,8 +396,14 @@ class MacosLogManager(BaseFeatureManager):
             :class:`MacosLogEntry` is yielded per JSON line captured
             until then.  When the runner declares ``streaming_output``
             (see :func:`ccai.interfaces.icommandrunner.runner_capabilities`)
-            it is called with ``stream_output=True`` and ``on_entry``
-            receives each entry live, as ``log stream`` emits it.
+            it is called with ``stream_output=True`` on a worker thread,
+            and the generator yields each entry live, as soon as
+            ``log stream`` has emitted its line (``on_entry`` receives
+            it then too).  An exception the run raises, or ``on_entry``
+            raises, is raised by the generator.  Closing the generator
+            early (``close()``, or ``break`` out of a ``for`` loop)
+            stops the run at its next output, or at ``tail_timeout``
+            at the latest; it does not wait for that.
 
             With ``follow=False`` the verb runs the non-streaming
             ``log show --predicate 'subsystem == "<name>"' --last
@@ -408,19 +416,17 @@ class MacosLogManager(BaseFeatureManager):
                            ``tail_timeout`` seconds.  When False,
                            yield the recent backlog and terminate.
             :param on_entry: Optional callback that receives every
-                             parsed entry exactly once: live (possibly
-                             from a runner thread) when the runner
-                             streams a following tail, otherwise when
-                             the run has ended.  The generator still
-                             yields every entry after the run either
-                             way.
+                             parsed entry exactly once: live (from the
+                             worker or a runner thread) when the
+                             runner streams a following tail, otherwise
+                             when the run has ended.  The generator
+                             yields every entry either way.
 
             :returns: A generator of :class:`MacosLogEntry`.  Never
                       elevates.
         """
         predicate = self._build_subsystem_predicate(name=name)
         cfg = self._typed_config()
-        streamed = False
 
         if follow:
             command: list[str] = [_LOG, "stream", "--predicate", predicate]
@@ -428,16 +434,10 @@ class MacosLogManager(BaseFeatureManager):
             command.append("ndjson")
 
             if runner_capabilities(self._runner).streaming_output is True:
-                streamed = True
-                line_feed = _LogLineFeed(on_entry=on_entry)
-                run_result = self._runner.run(
-                    list(command),
-                    elevated=False,
-                    timeout=cfg.tail_timeout,
-                    on_output=line_feed.feed,
-                    stream_output=True,
+                yield from self._stream_tail(
+                    command=command, timeout=cfg.tail_timeout, on_entry=on_entry,
                 )
-                line_feed.finish()
+                return
             else:
                 # A timed-out run still carries the output captured
                 # before the runner stopped the stream.
@@ -465,10 +465,82 @@ class MacosLogManager(BaseFeatureManager):
                 continue
             entry = _parse_one_log_line(line=stripped)
             if entry is not None:
-                if on_entry is not None and not streamed:
+                if on_entry is not None:
                     on_entry(entry)
                 yield entry
 
+        return
+
+    def _stream_tail(
+        self,
+        *,
+        command: list[str],
+        timeout: Optional[float],
+        on_entry: Optional[Callable[[MacosLogEntry], None]],
+    ) -> Iterator[MacosLogEntry]:
+        """
+            The live following tail of :meth:`tail_log`: the streaming
+            run happens on a worker thread and hands each entry to the
+            generator through a queue as soon as its line is complete.
+
+            :param command: The ``log stream`` argv.
+            :param timeout: The runner timeout (``tail_timeout``).
+            :param on_entry: The caller's callback, or None.
+
+            :returns: A generator of :class:`MacosLogEntry`.
+        """
+        entries: "queue.Queue" = queue.Queue()
+        closed = threading.Event()
+
+        def deliver(entry: MacosLogEntry) -> None:
+            if on_entry is not None:
+                on_entry(entry)
+            entries.put((_TAIL_ENTRY, entry))
+            return
+
+        line_feed = _LogLineFeed(on_entry=deliver)
+
+        def feed(chunk: str) -> None:
+            if closed.is_set():
+                # The consumer closed the generator: stop the run.
+                raise _TailClosed()
+            line_feed.feed(chunk)
+            return
+
+        def work() -> None:
+            try:
+                self._runner.run(
+                    list(command),
+                    elevated=False,
+                    timeout=timeout,
+                    on_output=feed,
+                    stream_output=True,
+                )
+                if not closed.is_set():
+                    line_feed.finish()
+                entries.put((_TAIL_DONE, None))
+            except _TailClosed:
+                entries.put((_TAIL_DONE, None))
+            except BaseException as run_err:  # pylint: disable=broad-except
+                # Handed to the consumer and raised there unchanged
+                # (a ConfigurationError or SemanticError included).
+                entries.put((_TAIL_FAILED, run_err))
+            return
+
+        worker = threading.Thread(target=work, name="macos-tail-log", daemon=True)
+        worker.start()
+        try:
+            while True:
+                kind, value = entries.get()
+                if kind == _TAIL_ENTRY:
+                    yield value
+                elif kind == _TAIL_FAILED:
+                    raise value
+                else:
+                    break
+            worker.join()
+        finally:
+            closed.set()
         return
 
     def list_logs(self) -> list[MacosLogInfo]:
@@ -1018,6 +1090,18 @@ def _extract_log_path_from_newsyslog(*, body: str) -> Optional[str]:
 
     rtnval = None
     return rtnval
+
+
+_TAIL_ENTRY = "entry"
+_TAIL_DONE = "done"
+_TAIL_FAILED = "failed"
+
+
+class _TailClosed(Exception):
+    """
+        Raised from the output callback of a live tail whose generator
+        was closed, so the runner stops the run.
+    """
 
 
 class _LogLineFeed:
