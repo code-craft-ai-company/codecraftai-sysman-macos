@@ -71,14 +71,14 @@ def _runner(agent: _FakeSshAgent, **config) -> MacosSshCommandRunner:
 
 def test_ssh_runner_declares_its_capabilities():
     """
-        The SSH runner declares private_stdin, binary_stdin and secret_args,
-        not streaming_output.  Constructing it does not connect.
+        The SSH runner declares private_stdin, binary_stdin, secret_args and
+        streaming_output (interop 2.1.0).  Constructing it does not connect.
     """
     runner = MacosSshCommandRunner(MacosSshRunnerConfig(host="example.invalid"))
     declared = runner_capabilities(runner)
     testbase.assert_true(declared.private_stdin)
     testbase.assert_true(declared.binary_stdin)
-    testbase.assert_false(declared.streaming_output)
+    testbase.assert_true(declared.streaming_output)
     testbase.assert_true(declared.secret_args)
     testbase.assert_equal(runner.agent, None)
     return
@@ -429,3 +429,111 @@ def _installed_paramiko():
     if importlib.util.find_spec("paramiko") is not None:
         rtnval = importlib.import_module("paramiko")
     return rtnval
+
+
+# ----------------------------------------------------------------------
+# Streaming output (stream_output=True, interop 2.1.0)
+# ----------------------------------------------------------------------
+class _ChunkingAgent(_FakeSshAgent):
+    """
+        Passes ``out_chunks`` / ``err_chunks`` to the run_cmd callbacks it is
+        given, then returns their concatenation (or raises ``raise_on_run``).
+    """
+
+    def __init__(self, out_chunks=(), err_chunks=(), raise_on_run=None):
+        super().__init__(raise_on_run=raise_on_run)
+        self.out_chunks = list(out_chunks)
+        self.err_chunks = list(err_chunks)
+
+    def run_cmd(self, command, **kwargs):
+        self.calls.append(dict(kwargs, command=command))
+        for name, chunks in (("on_output", self.out_chunks), ("on_error", self.err_chunks)):
+            if name in kwargs:
+                for chunk in chunks:
+                    kwargs[name](chunk)
+        if self.raise_on_run is not None:
+            raise self.raise_on_run
+        return (0, "".join(self.out_chunks), "".join(self.err_chunks))
+
+
+class _CallbackStop(Exception):
+    pass
+
+
+def test_stream_output_passes_the_chunks_while_the_command_runs():
+    agent = _ChunkingAgent(out_chunks=["one ", "two\n"], err_chunks=["warn\n"])
+    out, err = [], []
+    result = _runner(agent).run(["prog"], on_output=out.append, on_error=err.append, stream_output=True)
+    testbase.assert_equal(out, ["one ", "two\n"])
+    testbase.assert_equal(err, ["warn\n"])
+    testbase.assert_equal((result.exit_code, result.stdout, result.stderr), (0, "one two\n", "warn\n"))
+    return
+
+
+def test_without_stream_output_the_callbacks_get_the_output_once():
+    agent = _ChunkingAgent(out_chunks=["one ", "two\n"], err_chunks=["warn\n"])
+    out, err = [], []
+    _runner(agent).run(["prog"], on_output=out.append, on_error=err.append)
+    testbase.assert_false("on_output" in agent.calls[0] or "on_error" in agent.calls[0], repr(agent.calls))
+    testbase.assert_equal((out, err), (["one two\n"], ["warn\n"]))
+    return
+
+
+def test_a_failing_stream_callback_propagates_and_a_transport_failure_is_a_result():
+    def on_output(text):
+        raise _CallbackStop(text)
+
+    raised = None
+    try:
+        _runner(_ChunkingAgent(out_chunks=["x"])).run(["prog"], on_output=on_output, stream_output=True)
+    except _CallbackStop as xcpt:
+        raised = xcpt
+    testbase.assert_true(raised is not None, "the callback's exception was turned into a result")
+
+    out = []
+    agent = _ChunkingAgent(out_chunks=["partial"], raise_on_run=RuntimeError("connection reset"))
+    result = _runner(agent).run(["prog"], on_output=out.append, stream_output=True)
+    testbase.assert_equal(result.exit_code, -1)
+    testbase.assert_equal(out, ["partial"])
+    return
+
+
+def test_end_to_end_stream_output_arrives_before_the_command_finishes_on_both_backends():
+    """
+        The program prints a line, then waits until the callback has created
+        a marker file: it only prints 'second' when the first line reached
+        the callback while it was running.
+    """
+    _require_posix_tools()
+    import tempfile
+    program = (
+        "import os, sys, time\n"
+        "marker = sys.argv[1]\n"
+        "print('first', flush=True)\n"
+        "end = time.monotonic() + 30\n"
+        "while not os.path.exists(marker) and time.monotonic() < end:\n"
+        "    time.sleep(0.02)\n"
+        "print('second' if os.path.exists(marker) else 'not-streamed', flush=True)\n"
+    )
+    for backend in SSH_BACKENDS:
+        with private_home():
+            with RunnerTestServer() as server:
+                marker = os.path.join(tempfile.mkdtemp(dir=server.workdir), "marker")
+                chunks = []
+
+                def on_output(text, marker=marker, chunks=chunks):
+                    chunks.append(text)
+                    if not os.path.exists(marker):
+                        with open(marker, "w") as marker_file:
+                            marker_file.write("x")
+                    return
+
+                runner = _e2e_runner(server, backend)
+                result = runner.run([sys.executable, "-c", program, marker], on_output=on_output,
+                                    stream_output=True)
+            testbase.assert_equal(server.leftover_threads, [], backend)
+        context = "%s: %r %r" % (backend, result, chunks)
+        testbase.assert_equal(result.exit_code, 0, context)
+        testbase.assert_equal(result.stdout.splitlines(), ["first", "second"], context)
+        testbase.assert_equal("".join(chunks), result.stdout, context)
+    return

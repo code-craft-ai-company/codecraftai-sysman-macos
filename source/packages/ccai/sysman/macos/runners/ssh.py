@@ -39,7 +39,8 @@ from ccai.sysman.common.sshposixcommand import (
     posix_command_line,
 )
 from ccai.sysman.common.sshrunnersupport import (
-    SSH_RUNNER_CAPABILITIES,
+    SSH_STREAMING_RUNNER_CAPABILITIES,
+    OutputStreamRelay,
     classify_ssh_error,
     lossless_output_bytes,
     run_aspects,
@@ -65,7 +66,7 @@ __all__ = [
 
 
 #: The optional foundations runner features the macOS SSH runner delivers.
-MACOS_SSH_RUNNER_CAPABILITIES = SSH_RUNNER_CAPABILITIES
+MACOS_SSH_RUNNER_CAPABILITIES = SSH_STREAMING_RUNNER_CAPABILITIES
 
 # The base64 decoder spelling every macOS release accepts (macOS 12 and
 # older know only -D / --decode).
@@ -152,10 +153,11 @@ class MacosSshCommandRunner:
         :class:`ICommandRunner` implementation for macOS hosts over SSH,
         through interop's ``SshAgent``.
 
-        Declares ``private_stdin``, ``binary_stdin`` and ``secret_args`` (see
-        :attr:`capabilities`), not ``streaming_output``: ``SshAgent.run_cmd``
-        hands back the output only when the command has finished, so
-        ``on_output``/``on_error`` get it once, then.
+        Declares ``private_stdin``, ``binary_stdin``, ``secret_args`` and
+        ``streaming_output`` (see :attr:`capabilities`): with
+        ``stream_output=True`` the ``on_output``/``on_error`` callbacks get
+        the output while the command runs (interop 2.1.0); without it they
+        get it once, after the command.
     """
 
     def __init__(self, config: MacosSshRunnerConfig) -> None:
@@ -241,6 +243,7 @@ class MacosSshCommandRunner:
         on_error: Optional[Callable[[str], None]] = None,
         capture_output: bool = True,
         capture_bytes: bool = False,
+        stream_output: bool = False,
     ) -> MacosRunResult:
         """
             Execute a command on the remote host.
@@ -259,12 +262,22 @@ class MacosSshCommandRunner:
                           base64 text and decoded on the target.
             :param timeout: Completion timeout in seconds; the configuration's
                             ``default_timeout`` when None.
-            :param on_output: Called once with the whole stdout, when not empty.
-            :param on_error: Called once with the whole stderr, when not empty.
+            :param on_output: Called with the stdout text: once with the whole
+                              output after the command, or, with
+                              ``stream_output=True``, with each chunk while
+                              the command runs.
+            :param on_error: The same for the stderr text.
             :param capture_output: Kept for the ``ICommandRunner`` signature;
                                    output is always captured.
             :param capture_bytes: When True, :attr:`MacosRunResult.stdout_bytes`
                                   holds the raw standard output.
+
+            :param stream_output: When True (``streaming_output``), the
+                                  callbacks get the output while the
+                                  command runs (interop 2.1.0
+                                  ``run_cmd(on_output=, on_error=)``).  An
+                                  exception a callback raises stops the
+                                  command and propagates.
 
             :returns: The result; a transport failure is a result with exit
                       code -1 (``timed_out`` for a timeout), not an exception.
@@ -337,6 +350,7 @@ class MacosSshCommandRunner:
             on_output=on_output,
             on_error=on_error,
             capture_bytes=capture_bytes,
+            stream_output=stream_output,
         )
 
         final_result = self._apply_after_aspects(
@@ -354,28 +368,46 @@ class MacosSshCommandRunner:
         on_output: Optional[Callable[[str], None]],
         on_error: Optional[Callable[[str], None]],
         capture_bytes: bool,
+        stream_output: bool,
     ) -> MacosRunResult:
         """
             Runs the command line through the agent and turns the outcome
             (or a transport failure) into a result, updating the metrics.
         """
+        # stream_output: the callbacks get the chunks while the command runs.
+        relay = None
+        if stream_output is True:
+            relay = OutputStreamRelay(on_output, on_error)
+            run_kwargs = dict(run_kwargs, **relay.run_cmd_kwargs())
+
         start_monotonic = time.monotonic()
         error: Optional[BaseException] = None
         timed_out = False
         try:
             status, stdout_text, stderr_text = self._agent.run_cmd(command_line, **run_kwargs)
+            if relay is not None:
+                relay.finish()
         except (ConfigurationError, SemanticError):
             # A misuse is reported, not turned into a failed command result.
             raise
         except socket.timeout as ste:
+            if relay is not None and relay.is_callback_error(ste):
+                # The caller's own callback failed: not a transport failure.
+                raise
             error = ste
             timed_out = True
             status, stdout_text, stderr_text = -1, "", "Command timed out"
         except TimeoutError as toe:
+            if relay is not None and relay.is_callback_error(toe):
+                # The caller's own callback failed: not a transport failure.
+                raise
             error = toe
             timed_out = True
             status, stdout_text, stderr_text = -1, "", str(toe) or "Command timed out"
         except Exception as ex:
+            if relay is not None and relay.is_callback_error(ex):
+                # The caller's own callback failed: not a transport failure.
+                raise
             error = ex
             status, stdout_text, stderr_text = -1, "", str(ex)
         end_monotonic = time.monotonic()
@@ -383,9 +415,9 @@ class MacosSshCommandRunner:
         stdout_final = stdout_text if stdout_text is not None else ""
         stderr_final = stderr_text if stderr_text is not None else ""
 
-        if on_output is not None and len(stdout_final) > 0:
+        if relay is None and on_output is not None and len(stdout_final) > 0:
             on_output(stdout_final)
-        if on_error is not None and len(stderr_final) > 0:
+        if relay is None and on_error is not None and len(stderr_final) > 0:
             on_error(stderr_final)
 
         stdout_raw: Optional[bytes] = None
