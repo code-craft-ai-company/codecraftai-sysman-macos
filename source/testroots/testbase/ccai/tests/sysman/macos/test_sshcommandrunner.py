@@ -4,8 +4,9 @@
 
     The first part drives the runner with a recording fake agent; the
     end-to-end part runs real commands through codecraftai-protocol-ssh's
-    embedded server on 127.0.0.1 with interop's SshAgent, on both SSH
-    backends ("paramiko" and "native").
+    embedded server on 127.0.0.1 with interop's SshAgent, on every SSH
+    backend the installed interop offers ("paramiko" and "native" in 1.x,
+    "native" since 2.0).
 """
 
 import base64
@@ -186,15 +187,20 @@ def test_interop_and_paramiko_errors_are_classified_alike():
         Both interop backends' authentication failures give AUTH_ERROR.
     """
     from ccai.interop.protocols.ssh.exceptions import SshAuthenticationError, SshHostKeyError
-    import paramiko
+    # paramiko's exceptions are checked while an interop 1.x with the
+    # paramiko backend is installed; interop 2.0 removed paramiko (W12 P4).
+    paramiko = _installed_paramiko()
 
     cases = [
         (SshAuthenticationError("denied"), MacosSshErrorType.AUTH_ERROR),
-        (paramiko.AuthenticationException("denied"), MacosSshErrorType.AUTH_ERROR),
         (SshHostKeyError("changed"), MacosSshErrorType.HOST_KEY_ERROR),
-        (paramiko.BadHostKeyException("h", mock.Mock(), mock.Mock()), MacosSshErrorType.HOST_KEY_ERROR),
         (ConnectionRefusedError(), MacosSshErrorType.NETWORK_ERROR),
     ]
+    if paramiko is not None:
+        cases.extend([
+            (paramiko.AuthenticationException("denied"), MacosSshErrorType.AUTH_ERROR),
+            (paramiko.BadHostKeyException("h", mock.Mock(), mock.Mock()), MacosSshErrorType.HOST_KEY_ERROR),
+        ])
     for error, expected in cases:
         runner = _runner(_FakeSshAgent(raise_on_run=error))
         result = runner.run(["true"])
@@ -409,3 +415,17 @@ def test_end_to_end_elevation_runs_through_sudo_n():
         testbase.assert_true("sudo" in result.stderr.lower() or "password" in result.stderr.lower(),
                              repr(result))
     return
+
+
+def _installed_paramiko():
+    """
+        :returns: The paramiko module when it is installed (interop 1.x
+                  brings it), otherwise None (interop 2.0 removed it).
+    """
+    import importlib
+    import importlib.util
+
+    rtnval = None
+    if importlib.util.find_spec("paramiko") is not None:
+        rtnval = importlib.import_module("paramiko")
+    return rtnval
