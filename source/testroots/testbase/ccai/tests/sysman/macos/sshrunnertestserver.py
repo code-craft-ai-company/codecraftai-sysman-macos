@@ -19,6 +19,7 @@ import shutil
 import tempfile
 import threading
 
+from ccai.interop.protocols.ssh.sshbackend import SSH_BACKENDS as INTEROP_SSH_BACKENDS
 from ccai.protocols.ssh.server import (
     AUTH_METHOD_PASSWORD,
     SshAuthResult,
@@ -34,8 +35,10 @@ LOOPBACK = "127.0.0.1"
 TEST_USERNAME = "tester"
 TEST_PASSWORD = "p3-runner-pw"
 
-#: The interop SSH backends every end-to-end case runs on.
-SSH_BACKENDS = ("paramiko", "native")
+#: The interop SSH backends every end-to-end case runs on: every backend the
+#: installed interop offers ("paramiko" and "native" in 1.9 and 1.10, "native"
+#: alone since 2.0, which removed paramiko).
+SSH_BACKENDS = tuple(INTEROP_SSH_BACKENDS)
 
 _HOST_KEY = None
 _HOST_KEY_LOCK = threading.Lock()
