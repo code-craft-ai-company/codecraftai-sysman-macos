@@ -7,8 +7,8 @@ The command-execution feature is implemented as a single module,
 class.  This spec implements the command-execution contract defined at
 `codecraftai-sysman-common/specs/contracts/command-execution/contract.md` for macOS
 using `subprocess.run` (wrapped inside `MacosLocalCommandRunner`) for local execution
-and `paramiko` (wrapped inside `MacosSSHCommandRunner`, which lives in
-`codecraftai-protocol-ssh`) for remote execution.  The coordinator instantiates the
+and codecraftai-interop's `SshAgent` (wrapped inside `MacosSshCommandRunner`, which lives
+in `ccai.sysman.macos.runners.ssh`) for remote execution.  The coordinator instantiates the
 executor with a runner and a config, then calls `run`, `run_sequence`, or `run_script`
 to dispatch work.
 
@@ -27,7 +27,7 @@ inspect System Integrity Protection, Gatekeeper, or Transparency/Consent/Control
 those surface as runner-level failures with native error text in `stderr`.
 
 The feature works identically whether commands execute locally (via
-`MacosLocalCommandRunner`) or remotely over SSH (via `MacosSSHCommandRunner`).  The
+`MacosLocalCommandRunner`) or remotely over SSH (via `MacosSshCommandRunner`).  The
 executor has no knowledge of transport — it only speaks `ICommandRunner`.
 
 **See Also:** [Command Runner Architecture](../command-runner-architecture/design.md) for
@@ -63,8 +63,8 @@ details on local/SSH execution, reliability tracking, and aspect configuration.
           ┌──────────────┴──────────────┐
           ▼                             ▼
 ┌──────────────────────────┐  ┌──────────────────────────┐
-│ MacosLocalCommandRunner  │  │ MacosSSHCommandRunner    │
-│ - subprocess.run()       │  │ - paramiko connection    │
+│ MacosLocalCommandRunner  │  │ MacosSshCommandRunner    │
+│ - subprocess.run()       │  │ - SshAgent (interop)     │
 │ - sudo -n [-E] prepend   │  │ - reliability metrics    │
 │ - local execution        │  │ - connection retry       │
 └──────────────────────────┘  └──────────────────────────┘
@@ -214,7 +214,12 @@ Runners declare optional features through a `capabilities` property read with
 | Runner | `private_stdin` | `binary_stdin` | `streaming_output` | `secret_args` |
 |---|---|---|---|---|
 | `MacosLocalCommandRunner` | yes | yes | yes | yes |
-| `MacosSshCommandRunner` (skeleton, dispatch raises `NotImplementedError`) | no | no | no | no |
+| `MacosSshCommandRunner` (SshAgent-backed, W12 P3) | yes | yes | no | yes |
+
+`MacosSshCommandRunner` declares
+`ccai.sysman.common.sshrunnersupport.SSH_RUNNER_CAPABILITIES`.  `SshAgent.run_cmd` returns
+the output when the command has finished, so `on_output` / `on_error` get the whole output
+once, at the end.  `capture_bytes=True` gives the raw stdout as `stdout_bytes`.
 
 `MacosLocalCommandRunner` details:
 
@@ -236,11 +241,29 @@ Runners declare optional features through a `capabilities` property read with
 
 ### SSH Execution
 
-| Situation | Behaviour of `MacosSSHCommandRunner` |
+`MacosSshCommandRunner` adapts codecraftai-interop's `SshAgent` (interop >= 1.9.0, either
+backend, `"paramiko"` or `"native"`). The command line comes from
+`ccai.sysman.common.sshposixcommand` and works in the shells macOS accounts log in with
+(zsh, bash) as in sh.
+
+| Situation | Behaviour of `MacosSshCommandRunner` |
 |---|---|
-| Any invocation | Joined argv with `shlex.quote` applied per arg, sent over the existing paramiko channel |
-| `elevated=True` | Prepended with `sudo -n ` (and `-E ` when env present) before joining |
+| Any invocation | Joined argv with `shlex.quote` applied per arg, run by `SshAgent.run_cmd` on an exec channel |
+| `env` given | Names exported before the command; a name that is not a shell variable name raises `SemanticError` |
+| `elevated=True` | Prefixed with `sudo -n` (`<sudo_path>`), plus `--preserve-env=<names>` when env is given |
+| `stdin` (`str`) | Written to the exec channel, never on the command line |
+| `stdin` (`bytes`) | Sent on the channel as base64 text, decoded on the target with `base64 --decode` (accepted by all macOS releases) |
+| No `stdin` | The command reads `< /dev/null`, so it never waits on the open channel |
+| `SecretArg` element | Value sent on the channel; the command line (which `SshAgent` logs) holds only a shell variable reference |
+| Transport failure | Result with `exit_code=-1` (`timed_out=True` for a timeout); metrics `last_error_type` from `classify_ssh_error` |
 | `run_script` | Temp file is created on the remote host via the SSH file operator; executor supplies the local path, runner takes care of the upload + cleanup |
+
+Configuration (`MacosSshRunnerConfig`): `agent` or `host` + `username` (or `credential`),
+`port`, `password`, `key_filename`, `credential_identifier`, `aspects`, `backend`,
+`known_hosts_path`, `verify_host_keys` (default True; False is an explicit opt-out),
+`sudo_path`, `default_timeout`, `dry_run`. The agent is built on the first non-dry-run
+`run` (construction never connects); a missing `host` / `username` raises
+`ConfigurationError` then.
 
 ---
 
