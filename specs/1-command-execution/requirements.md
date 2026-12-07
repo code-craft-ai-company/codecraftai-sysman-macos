@@ -18,7 +18,7 @@ provides the capability to *do it* reliably, dry-run-aware, auditable, and typed
 system interaction happens through `ICommandRunner`; no direct `subprocess` call lives in
 the executor module itself except for the temp-file-backed script path which uses
 `tempfile.NamedTemporaryFile` and still routes execution through the runner.  Elevation
-on macOS is implemented by the runner prepending `sudo -n` (with `-E` when the caller
+on macOS is implemented by the runner prepending `sudo -n` (with `--preserve-env=<names>` when the caller
 supplies an explicit environment) — the executor itself only forwards the `elevated`
 boolean.  macOS System Integrity Protection and Transparency/Consent/Control prompts
 are surfaced verbatim through `stderr`; the executor does not interpret them.
@@ -150,7 +150,7 @@ into the parent process.
    fresh copy) to the runner so that downstream aspects do not mutate the caller's
    dict.
 4. WHEN a call is elevated AND the runner is the local `MacosLocalCommandRunner` THE
-   SYSTEM SHALL rely on the runner to add `sudo -n -E ...` so that the merged env
+   SYSTEM SHALL rely on the runner to add `sudo -n --preserve-env=<names> ...` so that the merged env
    survives the `sudo` invocation.
 
 ---
@@ -207,7 +207,7 @@ the runner, so that the executor never re-interprets the caller's policy.
 3. WHEN dry-run mode is active THE SYSTEM SHALL reflect the requested value verbatim on
    `MacosCommandResult.elevated` even though the runner is not invoked.
 4. WHEN the caller sets `elevated=True` on macOS and the runner is
-   `MacosLocalCommandRunner`, the runner SHALL prepend `["sudo", "-n"]` (and `-E` when
+   `MacosLocalCommandRunner`, the runner SHALL prepend `["sudo", "-n"]` (and `--preserve-env=<names>` when
    a merged env was supplied) so that a non-interactive sudo escalation occurs.
 
 ---
