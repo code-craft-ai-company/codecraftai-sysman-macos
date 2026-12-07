@@ -492,14 +492,14 @@ websocket = ["websocket-client (>=1.8.0,<2.0.0)"]
 
 [[package]]
 name = "codecraftai-interop"
-version = "2.0.0"
+version = "2.1.0"
 description = "Code Craft AI - Interop Package"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["main"]
 files = [
-    {file = "codecraftai_interop-2.0.0-py3-none-any.whl", hash = "sha256:0c5def3b76863ddfad1fc395fbd0eecf518f6897c4718424e91a4b07b15ea9b4"},
-    {file = "codecraftai_interop-2.0.0.tar.gz", hash = "sha256:6d0665a5a187c44182cdaa781171a3171f62ad1163c2f5d1b7d1ca2b2ebcf332"},
+    {file = "codecraftai_interop-2.1.0-py3-none-any.whl", hash = "sha256:4867ea8db3c9f027a6d7fd476f295182948a4fbdbc05555a430a58cfd9fabd58"},
+    {file = "codecraftai_interop-2.1.0.tar.gz", hash = "sha256:f6075b33429f155bd382c0f95e1e06d9fc63287fd139a0003c6cdce538251531"},
 ]
 
 [package.dependencies]
@@ -586,14 +586,14 @@ codecraftai-this-app = ">=1.0.0,<2.0.0"
 
 [[package]]
 name = "codecraftai-sysman-common"
-version = "1.5.0"
+version = "1.6.0"
 description = "Code Craft AI - System Management Common Foundation"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["main"]
 files = [
-    {file = "codecraftai_sysman_common-1.5.0-py3-none-any.whl", hash = "sha256:186d40faab02444e97c0acdc0cc2462c5373756ea907cafbf5b1c0ef5ab870f6"},
-    {file = "codecraftai_sysman_common-1.5.0.tar.gz", hash = "sha256:85afa93b3e3732986a6a3f2e9879529079d9d01ee8e0d9441a6d7f85e22fdcd8"},
+    {file = "codecraftai_sysman_common-1.6.0-py3-none-any.whl", hash = "sha256:531ca4405f003141c7a397932f351d6bf0e65a4a7c39b4c0b12137f9f5dc15f5"},
+    {file = "codecraftai_sysman_common-1.6.0.tar.gz", hash = "sha256:386dd08538527392e6073992ffcbb62bb795415a24f43f54ff8cf8c5537f4dc7"},
 ]
 
 [package.dependencies]
@@ -993,4 +993,4 @@ zstd = ["backports-zstd (>=1.0.0) ; python_version < \"3.14\""]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10,<4.0"
-content-hash = "0244bf6389ce52eda7d75bb1fde61dce5f470e7e29a3f1b3e8269c740378422e"
+content-hash = "63e4b00d267bb14a63c093478c6ff2a74d8afbd9aa542cb9d1b34b18dce16977"
