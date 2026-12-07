@@ -8,6 +8,8 @@
 """
 
 import json
+import threading
+import time
 
 from dataclasses import dataclass, field
 from typing import Callable, Optional
@@ -908,4 +910,128 @@ def test_tail_log_on_entry_with_a_runner_that_declares_nothing():
         ))
         testbase.assert_equal([e.message for e in seen], ["alpha"])
         testbase.assert_equal(len(yielded), 1)
+    return
+
+
+# ----------------------------------------------------------------------
+# A live tail_log generator: with a streaming runner, entries are
+# yielded while log stream runs
+# ----------------------------------------------------------------------
+
+
+class _GatedStreamingRunner:
+    """
+        A streaming runner whose run waits after each line until the
+        test lets it go on (or ``wait`` seconds pass), so a test can
+        tell whether an entry was yielded while the run was going.
+        With ``endless`` it keeps emitting lines until its callback
+        raises.
+    """
+
+    capabilities = RunnerCapabilities(streaming_output=True)
+
+    def __init__(self, messages, *, wait=10.0, endless=False, fail_with=None):
+        self.messages = list(messages)
+        self.wait = wait
+        self.endless = endless
+        self.fail_with = fail_with
+        self.go_on = threading.Event()
+        self.waited_out = []
+        self.callback_error = None
+        self.lines_sent = 0
+        self.finished = threading.Event()
+        self.thread_names = []
+
+    def run(self, args, *, elevated=False, timeout=None, on_output=None, stream_output=False, **kwargs):
+        self.thread_names.append(threading.current_thread().name)
+        try:
+            index = 0
+            while index < len(self.messages) or self.endless:
+                message = self.messages[index % len(self.messages)]
+                line = json.dumps({"timestamp": "t%d" % index, "subsystem": "s", "eventMessage": message})
+                try:
+                    on_output(line + "\n")
+                except BaseException as xcpt:
+                    self.callback_error = xcpt
+                    raise
+                self.lines_sent += 1
+                index += 1
+                if self.endless:
+                    if self.lines_sent >= 10000:
+                        break
+                    time.sleep(0.005)
+                    continue
+                self.waited_out.append(not self.go_on.wait(self.wait))
+                self.go_on.clear()
+            if self.fail_with is not None:
+                raise self.fail_with
+            rtnval = RunResult(exit_code=-1, stdout="", stderr="", timed_out=True)
+            return rtnval
+        finally:
+            self.finished.set()
+
+
+def test_tail_log_follow_yields_each_entry_while_the_stream_runs():
+    runner = _GatedStreamingRunner(["alpha", "beta", "gamma"])
+    manager = MacosLogManager(runner=runner, config=MacosLogManagerConfig(tail_timeout=30.0))
+    seen = []
+    messages = []
+    for entry in manager.tail_log(name="s", follow=True, on_entry=seen.append):
+        messages.append(entry.message)
+        testbase.assert_false(runner.finished.is_set(), "entry %r came after the run" % entry.message)
+        runner.go_on.set()
+    testbase.assert_equal(messages, ["alpha", "beta", "gamma"])
+    testbase.assert_equal([e.message for e in seen], messages)
+    testbase.assert_equal(runner.waited_out, [False, False, False])
+    testbase.assert_true(runner.thread_names[0] != threading.current_thread().name)
+    return
+
+
+def test_tail_log_follow_raises_what_the_run_raises_after_the_entries_before_it():
+    class TransportBroke(Exception):
+        pass
+
+    runner = _GatedStreamingRunner(["alpha"], wait=0.0, fail_with=TransportBroke("gone"))
+    manager = MacosLogManager(runner=runner, config=MacosLogManagerConfig())
+    messages = []
+    raised = None
+    try:
+        for entry in manager.tail_log(name="s", follow=True):
+            messages.append(entry.message)
+    except TransportBroke as xcpt:
+        raised = xcpt
+    testbase.assert_equal(messages, ["alpha"])
+    testbase.assert_true(raised is runner.fail_with)
+    return
+
+
+def test_tail_log_follow_raises_what_on_entry_raises():
+    class StopHere(Exception):
+        pass
+
+    def on_entry(entry):
+        raise StopHere(entry.message)
+
+    runner = _GatedStreamingRunner(["alpha", "beta"], wait=0.0)
+    manager = MacosLogManager(runner=runner, config=MacosLogManagerConfig())
+    raised = None
+    try:
+        list(manager.tail_log(name="s", follow=True, on_entry=on_entry))
+    except StopHere as xcpt:
+        raised = xcpt
+    testbase.assert_true(raised is not None, "on_entry's exception was lost")
+    testbase.assert_equal(runner.lines_sent, 0)
+    return
+
+
+def test_closing_the_tail_generator_stops_the_run_at_its_next_output():
+    runner = _GatedStreamingRunner(["alpha"], endless=True)
+    manager = MacosLogManager(runner=runner, config=MacosLogManagerConfig())
+    tail = manager.tail_log(name="s", follow=True)
+    first = next(tail)
+    tail.close()
+    testbase.assert_equal(first.message, "alpha")
+    testbase.assert_true(runner.finished.wait(10.0), "the run did not stop")
+    testbase.assert_true(runner.callback_error is not None, "the run was not told to stop")
+    testbase.assert_true(runner.lines_sent < 10000, "the run went on to its end")
     return

@@ -161,7 +161,9 @@ items (`[ ]`) identify remaining work.
   `_parse_rotation_policy` so callers can introspect a previously
   written drop-in.
 
-- [ ] 27. **Tail bounding**: production callers need a way to
-  bound `tail_log` (line count, deadline, or sentinel).  Today the
-  iterator yields until the runner's stdout drains.  Revisit once
-  `ICommandRunner` exposes a streaming surface.
+- [x] 27. **Tail bounding**: production callers need a way to
+  bound `tail_log` (line count, deadline, or sentinel).  Done: the
+  deadline is `tail_timeout`; with a runner that declares
+  `streaming_output` the generator yields live, so a caller stops at a
+  line count or sentinel by closing it (or `break`), which stops the
+  run at its next output.
