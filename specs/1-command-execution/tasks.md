@@ -29,7 +29,7 @@ file is a separate (future) Layer-2 facade and is not part of this batch.
   `reset_metrics`
 - [x] R10. Implement `run(args, *, elevated, cwd, env, stdin, timeout, on_output,
   on_error, capture_output)` -- `subprocess.run`-backed
-- [x] R11. Elevation prepends `sudo -n` (and `-E` when env is supplied), per the
+- [x] R11. Elevation prepends `sudo -n` (and `--preserve-env=<names>` when env is supplied), per the
   macOS sysman contract
 - [x] R12. Env merge with `os.environ` controlled by config
 - [x] R13. Dry-run path: synthetic success result, no subprocess invocation
@@ -190,7 +190,7 @@ Layer 3 feature manager already shipped.
   `MacosCommandResult` / `MacosSequenceResult` / `MacosCommandSpec` field shapes match
   the cross-OS contract at
   `codecraftai-sysman-common/specs/contracts/command-execution/contract.md` exactly,
-  including the macOS-specific `sudo -n -E` elevation path and the `/bin/bash` default
+  including the macOS-specific `sudo -n` elevation path (`-E` until D69, `--preserve-env=<names>` since) and the `/bin/bash` default
   shell behaviour.
 
 - [ ] 38. **Shell-version review**: decide whether the default `shell_path` should
@@ -215,3 +215,7 @@ Layer 3 feature manager already shipped.
   (`timed_out` for timeouts), metrics classified by
   `ccai.sysman.common.sshrunnersupport.classify_ssh_error`.
   Tests: `test_sshcommandrunner.py` (with `sshrunnertestserver.py`).
+
+- [x] D69. The local runner elevates with `sudo -n --preserve-env=<names>` when `env` is given, instead of
+  `sudo -n -E`: sudo-rs (Ubuntu's sudo since 25.10) ignores `-E` with a warning, so the variables were dropped.
+  Tests: `test_localcommandrunner.py` (argv check and a real-sudo check where sudo needs no password).

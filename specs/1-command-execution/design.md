@@ -22,7 +22,7 @@ performed in the module is:
 
 Environment merging is performed in pure Python using `os.environ`.  Elevation on
 macOS is delegated to the runner; `MacosLocalCommandRunner` prepends `sudo -n` (plus
-`-E` when an explicit env is supplied) when `elevated=True`.  The executor does not
+`--preserve-env=<names>` when an explicit env is supplied) when `elevated=True`.  The executor does not
 inspect System Integrity Protection, Gatekeeper, or Transparency/Consent/Control state;
 those surface as runner-level failures with native error text in `stderr`.
 
@@ -289,7 +289,7 @@ else:
 
 | Situation | Executor behaviour | Runner behaviour |
 |---|---|---|
-| `elevated=True` | Forward to runner unchanged | `MacosLocalCommandRunner` prepends `sudo -n` (plus `-E` when env is present); `MacosSSHCommandRunner` prepends `sudo -n ` to the joined command |
+| `elevated=True` | Forward to runner unchanged | `MacosLocalCommandRunner` prepends `sudo -n` (plus `--preserve-env=<names>` when env is present); `MacosSshCommandRunner` does the same on the remote command line |
 | `elevated=False` | Forward to runner unchanged | Runner calls `subprocess.run` (or ssh channel) with the argv as-is |
 | Running as root | `elevated` is still forwarded; the runner MAY short-circuit elevation when `os.geteuid() == 0` |
 
