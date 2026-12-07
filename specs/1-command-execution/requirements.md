@@ -6,8 +6,9 @@ The command-execution feature provides the `codecraftai-sysman-macos` package wi
 ability to dispatch OS-level commands, ordered sequences, and short inline shell scripts
 through an `ICommandRunner` abstraction.  This spec implements the command-execution
 contract defined at `codecraftai-sysman-common/specs/contracts/command-execution/contract.md`
-for macOS using `subprocess.run` (wrapped by `MacosLocalCommandRunner`) and `paramiko`
-SSH (wrapped by `MacosSSHCommandRunner` in `codecraftai-protocol-ssh`).  It covers single
+for macOS using `subprocess.run` (wrapped by `MacosLocalCommandRunner`) and SSH through
+codecraftai-interop's `SshAgent` (wrapped by `MacosSshCommandRunner` in
+`ccai.sysman.macos.runners.ssh`).  It covers single
 command execution, ordered command sequences with a stop-on-failure policy, and
 temp-file-backed script execution via `/bin/bash`.
 

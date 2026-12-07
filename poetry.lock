@@ -457,14 +457,14 @@ files = [
 
 [[package]]
 name = "codecraftai-foundations"
-version = "1.4.0"
+version = "1.5.0"
 description = "Code Craft AI - Foundations Package"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["main", "dev"]
 files = [
-    {file = "codecraftai_foundations-1.4.0-py3-none-any.whl", hash = "sha256:ea9fd6ce6d8d892de445f96e6a2f2455e7aafb054d204bb4fbb16251ad43352c"},
-    {file = "codecraftai_foundations-1.4.0.tar.gz", hash = "sha256:362d71ea3bd60c1ee2443e3d1ab7a853fec19ed0d554deebfe3262ea95f2be84"},
+    {file = "codecraftai_foundations-1.5.0-py3-none-any.whl", hash = "sha256:f71ebeab2a309cfdcf1af7e4cb8d461cb3a89b80464f4307e8133df06fc667e3"},
+    {file = "codecraftai_foundations-1.5.0.tar.gz", hash = "sha256:33b0475e9a6d193f5f751bf02a7e5082d680ac3e6756bd690b94a99ef067a4a2"},
 ]
 
 [[package]]
@@ -492,22 +492,23 @@ websocket = ["websocket-client (>=1.8.0,<2.0.0)"]
 
 [[package]]
 name = "codecraftai-interop"
-version = "1.6.0"
+version = "1.9.0"
 description = "Code Craft AI - Interop Package"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["main"]
 files = [
-    {file = "codecraftai_interop-1.6.0-py3-none-any.whl", hash = "sha256:6dcbd2e1aad317897d5e1877d4dbdf88af1f9ba7f89acef87086a1fd51ba1103"},
-    {file = "codecraftai_interop-1.6.0.tar.gz", hash = "sha256:6a358a7c515a50e17a43ac9385a5fe5e85e7077b2551e575177568b1ecd5c8d8"},
+    {file = "codecraftai_interop-1.9.0-py3-none-any.whl", hash = "sha256:74cae245eab8e662aabaa24042db03bb90f6830302ae2d122b34c53378124c36"},
+    {file = "codecraftai_interop-1.9.0.tar.gz", hash = "sha256:9cb81d9b8d3e61eea30a972418027b08c0d5897f00bcdf75616c1638689a123f"},
 ]
 
 [package.dependencies]
 click = ">=8.2.1,<9.0.0"
 codecraftai-credentials = ">=1.0.0,<2.0.0"
-codecraftai-foundations = ">=1.0.0,<2.0.0"
+codecraftai-foundations = ">=1.5.0,<2.0.0"
 codecraftai-integration-runtime = ">=1.0.0,<2.0.0"
 codecraftai-networking = ">=1.0.0,<2.0.0"
+codecraftai-protocol-ssh = ">=1.10.1,<2.0.0"
 codecraftai-restclient-base = ">=1.0.0,<2.0.0"
 codecraftai-runtime = ">=1.0.0,<2.0.0"
 codecraftai-testbase = ">=1.0.0,<2.0.0"
@@ -532,6 +533,24 @@ files = [
 
 [package.dependencies]
 codecraftai-foundations = ">=1.0.0,<2.0.0"
+
+[[package]]
+name = "codecraftai-protocol-ssh"
+version = "1.10.1"
+description = "Code Craft AI - SSH Protocol"
+optional = false
+python-versions = "<4.0,>=3.10"
+groups = ["main"]
+files = [
+    {file = "codecraftai_protocol_ssh-1.10.1-py3-none-any.whl", hash = "sha256:4a56ab639a1ef083efad513d72866ba4582f59c589f71de31ed90b79b0f6c638"},
+    {file = "codecraftai_protocol_ssh-1.10.1.tar.gz", hash = "sha256:db3616b8a8fbf1642674094a1df88bd479e4eaef5ea3b5390889598b99eea6b8"},
+]
+
+[package.dependencies]
+codecraftai-credentials = ">=1.0.0,<2.0.0"
+codecraftai-foundations = ">=1.5.0,<2.0.0"
+codecraftai-xmodules = ">=1.0.0,<2.0.0"
+cryptography = {version = ">=45.0.5,<51.0.0", extras = ["ssh"]}
 
 [[package]]
 name = "codecraftai-restclient-base"
@@ -568,18 +587,18 @@ codecraftai-this-app = ">=1.0.0,<2.0.0"
 
 [[package]]
 name = "codecraftai-sysman-common"
-version = "1.3.0"
+version = "1.5.0"
 description = "Code Craft AI - System Management Common Foundation"
 optional = false
 python-versions = "<4.0,>=3.10"
 groups = ["main"]
 files = [
-    {file = "codecraftai_sysman_common-1.3.0-py3-none-any.whl", hash = "sha256:2345d0173d6e7f3dd38d989d1eb484870a972cd6fb0a0dc0b2438d00f3bda5a2"},
-    {file = "codecraftai_sysman_common-1.3.0.tar.gz", hash = "sha256:447b288351449eeb88af854c53db9b72d43427531808b2ac16332e0b4ad974bf"},
+    {file = "codecraftai_sysman_common-1.5.0-py3-none-any.whl", hash = "sha256:186d40faab02444e97c0acdc0cc2462c5373756ea907cafbf5b1c0ef5ab870f6"},
+    {file = "codecraftai_sysman_common-1.5.0.tar.gz", hash = "sha256:85afa93b3e3732986a6a3f2e9879529079d9d01ee8e0d9441a6d7f85e22fdcd8"},
 ]
 
 [package.dependencies]
-codecraftai-foundations = ">=1.0.0,<2.0.0"
+codecraftai-foundations = ">=1.5.0,<2.0.0"
 
 [[package]]
 name = "codecraftai-testbase"
@@ -693,6 +712,7 @@ files = [
 ]
 
 [package.dependencies]
+bcrypt = {version = ">=3.1.5", optional = true, markers = "extra == \"ssh\""}
 cffi = {version = ">=2.0.0", markers = "platform_python_implementation != \"PyPy\""}
 typing-extensions = {version = ">=4.13.2", markers = "python_full_version < \"3.11.0\""}
 
@@ -1049,4 +1069,4 @@ zstd = ["backports-zstd (>=1.0.0) ; python_version < \"3.14\""]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.10,<4.0"
-content-hash = "cd25fbed06c213fb7ae1a410b24bbd7b8e71d33d5aba27eb57bc026c9e9ec059"
+content-hash = "a6a9eee6edc6d89e2b0cb36e233811a4ae80f5490f302deaaf49a0892f1b3320"

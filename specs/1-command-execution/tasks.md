@@ -41,7 +41,7 @@ file is a separate (future) Layer-2 facade and is not part of this batch.
 - [x] R18. Aspect chain: before-execute in registration order, after-execute in
   reverse
 
-### SSH runner — Implemented (skeleton)
+### SSH runner — Implemented (skeleton; superseded by W12 P3, now SshAgent-backed)
 
 - [x] R19. Implement `MacosSshRunnerConfig` with full surface (host, username,
   port, password, key_filename, agent, dry_run, sudo_path, default_timeout)
@@ -196,3 +196,22 @@ Layer 3 feature manager already shipped.
 - [ ] 38. **Shell-version review**: decide whether the default `shell_path` should
   remain `/bin/bash` (macOS 3.2) or migrate to `/opt/homebrew/bin/bash` for scripts
   that rely on modern bash features.
+
+## W12 P3
+
+- [x] W12 P3. SSH command runner (1.6.0, needs codecraftai-sysman-common 1.5.0 and
+  codecraftai-interop >= 1.9.0). `MacosSshCommandRunner` is no longer a skeleton: it
+  adapts interop's `SshAgent` (backend `"paramiko"` or `"native"`, config field `backend`),
+  built on the first non-dry-run `run` (construction never connects; missing `host` /
+  `username` -> `ConfigurationError` at run time). New config fields `credential`,
+  `credential_identifier`, `aspects`, `backend`, `known_hosts_path`, `verify_host_keys`
+  (default True). Declares `private_stdin`, `binary_stdin`, `secret_args` (not
+  `streaming_output`; `on_output` / `on_error` get the whole output once at the end);
+  `capture_bytes` gives raw stdout. Command line from `ccai.sysman.common.sshposixcommand`:
+  `SecretArg` values and stdin on the exec channel, `bytes` stdin as base64 decoded with
+  `base64 --decode` (all macOS releases), `< /dev/null` without stdin, env names must be
+  shell variable names (`SemanticError`), `elevated=True` -> `sudo -n` plus
+  `--preserve-env=<names>` with env. Transport failures are results with exit code -1
+  (`timed_out` for timeouts), metrics classified by
+  `ccai.sysman.common.sshrunnersupport.classify_ssh_error`.
+  Tests: `test_sshcommandrunner.py` (with `sshrunnertestserver.py`).
